@@ -161,7 +161,16 @@ async function bootstrap() {
   initDefaultReportRange();
 
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    let swReloading = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (swReloading) return;
+      swReloading = true;
+      window.location.reload();
+    });
+    navigator.serviceWorker
+      .register('./sw.js', { updateViaCache: 'none' })
+      .then((reg) => reg.update().catch(() => {}))
+      .catch(() => {});
   }
 
   window.addEventListener('beforeinstallprompt', (e) => {
@@ -1293,6 +1302,8 @@ function renderFleetMonitor() {
     { id: 'fora_jornada', label: 'Fora de Jornada' },
   ];
 
+  const cloud = getCloudSyncStatus();
+
   return `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;flex-wrap:wrap">
       <div>
@@ -1305,6 +1316,20 @@ function renderFleetMonitor() {
         <button id="btn-fleet-pdf-quick" class="btn btn-sm btn-primary">${ICONS.fileText} Espelho PDF</button>
       </div>
     </div>
+
+    ${
+      !cloud.configured
+        ? `
+          <div class="card" style="background:var(--amber-soft);border-color:rgba(217,119,6,0.4);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+            <div style="font-size:0.82rem;flex:1;min-width:200px">
+              <strong>Banco na Nuvem (Supabase) não conectado</strong>
+              <div style="color:var(--ink-secondary)">Conecte seu banco gratuito para cadastrar motoristas e receber batidas de todos os celulares em tempo real.</div>
+            </div>
+            <button type="button" id="btn-open-cloud-home" class="btn btn-sm btn-primary">Conectar Supabase</button>
+          </div>
+        `
+        : ''
+    }
 
     <div class="kpi-grid">
       <div class="kpi-card">
@@ -2328,6 +2353,7 @@ function bindManagerEvents() {
   });
 
   // Cadastros & Nuvem
+  document.getElementById('btn-open-cloud-home')?.addEventListener('click', () => openCloudConfigModal());
   document.getElementById('btn-open-cloud-card')?.addEventListener('click', () => openCloudConfigModal());
   document.getElementById('btn-open-cloud-banner')?.addEventListener('click', () => openCloudConfigModal());
 
