@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="pt-BR" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>RotaPonto v2 — Ponto Facial 1:1, Jornada e Gestão de Frota</title>
+  <meta name="description" content="PWA de registro de ponto facial 1:1 com câmera frontal, GPS, placa Mercosul, hodômetro, paradas de jornada (Lei 13.103), monitor da frota, comprovante SHA-256, CSV e Espelho de Ponto PDF." />
+  <meta name="theme-color" content="#0F2942" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="RotaPonto v2" />
+
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./assets/icon.svg" />
+  <link rel="apple-touch-icon" href="./assets/icon-192.png" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <div class="boot-loader" role="status" aria-live="polite">
+      <div class="boot-logo">
+        <img src="./assets/icon.svg" alt="RotaPonto v2" width="56" height="56" />
+      </div>
+      <p>Inicializando RotaPonto v2...</p>
+    </div>
+  </div>
+
+  <!-- Modal Global (Câmera 1:1, Comprovante SHA-256, Cadastros, Cadastro Facial) -->
+  <div id="modal-root" class="modal-backdrop hidden" aria-hidden="true"></div>
+
+  <!-- Toast Container -->
+  <div id="toast-root" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

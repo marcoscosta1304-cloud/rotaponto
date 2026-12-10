@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0F2942"/>
+      <stop offset="100%" stop-color="#0A1B2E"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <!-- Outer biometric/radar brackets -->
+  <path d="M128 176 V136 C128 124 136 116 148 116 H188" fill="none" stroke="#38BDF8" stroke-width="18" stroke-linecap="round" opacity="0.85"/>
+  <path d="M384 176 V136 C384 124 376 116 364 116 H324" fill="none" stroke="#38BDF8" stroke-width="18" stroke-linecap="round" opacity="0.85"/>
+  <path d="M128 336 V376 C128 388 136 396 148 396 H188" fill="none" stroke="#38BDF8" stroke-width="18" stroke-linecap="round" opacity="0.85"/>
+  <path d="M384 336 V376 C384 388 376 396 364 396 H324" fill="none" stroke="#38BDF8" stroke-width="18" stroke-linecap="round" opacity="0.85"/>
+  <!-- Location Pin + Clock Dial -->
+  <path d="M256 122 C192 122 142 172 142 236 C142 314 236 394 248 404 C253 408 259 408 264 404 C276 394 370 314 370 236 C370 172 320 122 256 122 Z" fill="url(#amber)"/>
+  <circle cx="256" cy="232" r="74" fill="#0F2942"/>
+  <!-- Clock hands + Verified dot -->
+  <path d="M256 184 V232 L292 254" fill="none" stroke="#FFFFFF" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="256" cy="232" r="10" fill="#FBBF24"/>
+</svg>
