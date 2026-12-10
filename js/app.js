@@ -24,10 +24,15 @@ import {
   addPunch,
   authenticate,
   buildTimesheetRows,
+  clearDemoDataKeepReal,
+  deleteUser,
+  deleteVehicle,
   DRIVER_STATES,
   EVENT_TYPES,
+  flushPendingSyncQueue,
   formatDuration,
   formatDurationClock,
+  getCloudSyncStatus,
   getDateKey,
   getDriverLiveSummary,
   getDriverPunches,
@@ -39,10 +44,22 @@ import {
   saveStore,
   setSessionUser,
   setTheme,
+  syncCompanySettings,
+  syncWithCloud,
   updateUserFaceBase,
+  uploadLocalDatabaseToCloud,
   upsertUser,
   upsertVehicle,
 } from './store.js';
+import {
+  clearCloudConfig,
+  generateFleetShareLink,
+  getCloudConfig,
+  isCloudConfigured,
+  saveCloudConfig,
+  SUPABASE_SCHEMA_SQL,
+  testCloudConnection,
+} from './cloud.js';
 import { downloadCSV, downloadOvertimeCSV, triggerBlobDownload } from './export-csv.js';
 import { generateTimesheetPDF } from './export-pdf.js';
 import { calculateFleetOvertimeANTT, formatBRL, normalizeAnttConfig } from './antt.js';
@@ -160,8 +177,32 @@ async function bootstrap() {
     setupSessionDefaults(ui.user);
   }
 
+  window.addEventListener('online', async () => {
+    if (!isCloudConfigured()) return;
+    const res = await flushPendingSyncQueue();
+    if (res.flushed > 0) {
+      showToast(`${res.flushed} registro(s) sincronizado(s) com a nuvem!`, 'success');
+      await syncWithCloud();
+      render();
+    }
+  });
+
   render();
   startLiveClock();
+  startCloudAutoSync();
+}
+
+function startCloudAutoSync() {
+  setInterval(async () => {
+    if (!isCloudConfigured() || !ui.user || !navigator.onLine) return;
+    // Evita re-renderizar enquanto um modal (câmera/formulário) estiver aberto
+    const modalOpen = !document.getElementById('modal-root')?.classList.contains('hidden');
+    if (modalOpen) return;
+    const res = await syncWithCloud();
+    if (res.ok && ui.user.role === 'gestor') {
+      render();
+    }
+  }, 20000);
 }
 
 function setupSessionDefaults(user) {
@@ -228,6 +269,7 @@ function render() {
   }
 
   const isManager = ui.user.role === 'gestor';
+  const cloud = getCloudSyncStatus();
   const navItems = isManager
     ? [
         { id: 'frota', label: 'Monitor Frota', icon: ICONS.radar },
@@ -256,9 +298,20 @@ function render() {
           </div>
         </div>
         <div class="topbar-actions">
-          <span class="role-chip ${isManager ? 'manager' : 'driver'}">
-            ${isManager ? 'Painel Gestor' : 'Motorista'}
-          </span>
+          ${
+            isManager
+              ? `<button id="btn-cloud-status" type="button" class="role-chip ${cloud.configured ? 'driver' : 'manager'}" style="cursor:pointer" title="Configurar banco de dados na nuvem (Supabase)">
+                  ${cloud.configured ? (cloud.pendingCount > 0 ? `Nuvem (${cloud.pendingCount})` : '● Nuvem') : 'Banco Local'}
+                </button>`
+              : `<span class="role-chip driver">Motorista</span>`
+          }
+          ${
+            cloud.configured
+              ? `<button id="btn-sync-now" class="icon-btn" title="Sincronizar agora com a nuvem" aria-label="Sincronizar">
+                  ${ICONS.refresh}
+                </button>`
+              : ''
+          }
           <button id="btn-theme-toggle" class="icon-btn" title="${theme === 'dark' ? 'Modo Diurno' : 'Modo Cabine Noturna'}" aria-label="Alternar tema">
             ${theme === 'dark' ? ICONS.sun : ICONS.moon}
           </button>
@@ -441,7 +494,7 @@ function bindLoginEvents() {
     });
   });
 
-  document.getElementById('login-form')?.addEventListener('submit', (e) => {
+  document.getElementById('login-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const cpf = cleanCPF(cpfInput.value);
     const pin = pinInput.value.trim();
@@ -457,7 +510,21 @@ function bindLoginEvents() {
       return;
     }
 
-    const res = authenticate(cpf, pin);
+    let res = authenticate(cpf, pin);
+    if (!res.ok && isCloudConfigured()) {
+      const submitBtn = document.getElementById('btn-login-submit');
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Consultando base na nuvem...';
+      }
+      await syncWithCloud();
+      res = authenticate(cpf, pin);
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Entrar no RotaPonto v2';
+      }
+    }
+
     if (!res.ok) {
       errBox.textContent = res.error;
       errBox.classList.remove('hidden');
@@ -478,6 +545,22 @@ function bindShellEvents() {
       render();
       window.scrollTo({ top: 0, behavior: 'smooth' });
     });
+  });
+
+  document.getElementById('btn-cloud-status')?.addEventListener('click', () => {
+    openCloudConfigModal();
+  });
+
+  document.getElementById('btn-sync-now')?.addEventListener('click', async () => {
+    showToast('Sincronizando com a nuvem...');
+    const res = await syncWithCloud();
+    if (res.ok) {
+      ui.user = getSessionUser() || ui.user;
+      showToast('Base sincronizada com sucesso!', 'success');
+      render();
+    } else {
+      showToast(`Falha na sincronização: ${res.error}`, 'error');
+    }
   });
 
   document.getElementById('btn-theme-toggle')?.addEventListener('click', () => {
@@ -1802,12 +1885,40 @@ function renderAuditRecords() {
 
 function renderFleetAndTeam() {
   const db = getStore();
+  const cloud = getCloudSyncStatus();
+  const hasDemoAccounts = db.users.some((u) => u.isDemoAccount === true);
+
   return `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;flex-wrap:wrap">
       <h2 class="section-heading" style="margin:0">Equipe &amp; Frota de Veículos</h2>
-      <div style="display:flex;gap:8px">
-        <button id="btn-new-driver" class="btn btn-sm btn-primary">+ Novo Colaborador</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button id="btn-open-cloud-card" class="btn btn-sm ${cloud.configured ? 'btn-emerald' : 'btn-outline'}">
+          ${ICONS.shield} ${cloud.configured ? 'Nuvem Conectada' : 'Conectar Banco (Nuvem)'}
+        </button>
+        <button id="btn-new-driver" class="btn btn-sm btn-primary">+ Novo Motorista</button>
         <button id="btn-new-vehicle" class="btn btn-sm btn-accent">+ Novo Veículo</button>
+      </div>
+    </div>
+
+    <div class="card" style="background:${cloud.configured ? 'var(--emerald-soft)' : 'var(--amber-soft)'};border-color:${cloud.configured ? 'rgba(5,150,105,0.3)' : 'rgba(217,119,6,0.35)'};display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+      <div style="font-size:0.82rem;flex:1;min-width:220px">
+        ${
+          cloud.configured
+            ? `<strong>✓ Banco de Dados na Nuvem (Supabase) Ativo</strong>
+               <div style="color:var(--ink-secondary)">Cadastros de motoristas, veículos e batidas de ponto sincronizam automaticamente entre todos os celulares da frota.${cloud.lastSyncAt ? ` Último sync: ${fmtTime(cloud.lastSyncAt)}.` : ''}</div>`
+            : `<strong>Modo Local (apenas neste aparelho)</strong>
+               <div style="color:var(--ink-secondary)">Conecte seu banco gratuito no <strong>Supabase</strong> para cadastrar motoristas um por vez aqui e sincronizar em tempo real com os celulares deles.</div>`
+        }
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        ${
+          hasDemoAccounts
+            ? `<button type="button" id="btn-clear-demo-real" class="btn btn-sm btn-outline">Limpar Dados Demo</button>`
+            : ''
+        }
+        <button type="button" id="btn-open-cloud-banner" class="btn btn-sm ${cloud.configured ? 'btn-outline' : 'btn-primary'}">
+          ${cloud.configured ? 'Gerenciar Nuvem / Link Frota' : 'Configurar Supabase'}
+        </button>
       </div>
     </div>
 
@@ -1824,7 +1935,7 @@ function renderFleetAndTeam() {
               <th>Perfil</th>
               <th>CNH / Unidade</th>
               <th>Biometria Base</th>
-              <th>Ação</th>
+              <th>Ações</th>
             </tr>
           </thead>
           <tbody>
@@ -1836,7 +1947,7 @@ function renderFleetAndTeam() {
                     <div style="display:flex;align-items:center;gap:10px">
                       <img src="${u.faceBasePhoto}" alt="${esc(u.name)}" style="width:36px;height:36px;border-radius:9px;object-fit:cover;border:1px solid var(--border)" />
                       <div>
-                        <div style="font-weight:700">${esc(u.name)}</div>
+                        <div style="font-weight:700">${esc(u.name)} ${u.isDemoAccount ? '<span class="badge badge-slate" style="font-size:0.64rem;margin-left:4px">Demo</span>' : ''}</div>
                         <div class="mono" style="font-size:0.72rem;color:var(--ink-muted)">${esc(u.matricula)}</div>
                       </div>
                     </div>
@@ -1861,9 +1972,17 @@ function renderFleetAndTeam() {
                     </span>
                   </td>
                   <td>
-                    <button type="button" class="btn btn-sm btn-outline" data-enroll-user="${u.id}">
-                      ${ICONS.camera} Face Base
-                    </button>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap">
+                      <button type="button" class="btn btn-sm btn-outline" data-enroll-user="${u.id}" title="Cadastrar foto facial">
+                        ${ICONS.camera} Face
+                      </button>
+                      <button type="button" class="btn btn-sm btn-outline" data-edit-user="${u.id}">Editar</button>
+                      ${
+                        cleanCPF(u.cpf) !== '07385538169'
+                          ? `<button type="button" class="btn btn-sm btn-ghost" style="color:var(--crimson)" data-delete-user="${u.id}">Excluir</button>`
+                          : ''
+                      }
+                    </div>
                   </td>
                 </tr>
               `
@@ -1887,25 +2006,36 @@ function renderFleetAndTeam() {
               <th>Ano</th>
               <th>Hodômetro Atual</th>
               <th>Status</th>
+              <th>Ações</th>
             </tr>
           </thead>
           <tbody>
-            ${db.vehicles
-              .map(
-                (v) => `
-                <tr>
-                  <td>${renderMercosulPlateHTML(v.plate, 'sm')}</td>
-                  <td>
-                    <div style="font-weight:700">${esc(v.model)}</div>
-                    <div style="font-size:0.74rem;color:var(--ink-muted)">${esc(v.type)}</div>
-                  </td>
-                  <td class="mono">${v.year}</td>
-                  <td class="mono"><strong>${Number(v.odometer).toLocaleString('pt-BR')} km</strong></td>
-                  <td><span class="badge badge-emerald">${esc(v.status)}</span></td>
-                </tr>
-              `
-              )
-              .join('')}
+            ${
+              db.vehicles.length === 0
+                ? `<tr><td colspan="6" class="empty-state">Nenhum veículo cadastrado ainda. Clique em "+ Novo Veículo".</td></tr>`
+                : db.vehicles
+                    .map(
+                      (v) => `
+                      <tr>
+                        <td>${renderMercosulPlateHTML(v.plate, 'sm')}</td>
+                        <td>
+                          <div style="font-weight:700">${esc(v.model)}</div>
+                          <div style="font-size:0.74rem;color:var(--ink-muted)">${esc(v.type)}</div>
+                        </td>
+                        <td class="mono">${v.year}</td>
+                        <td class="mono"><strong>${Number(v.odometer).toLocaleString('pt-BR')} km</strong></td>
+                        <td><span class="badge badge-emerald">${esc(v.status)}</span></td>
+                        <td>
+                          <div style="display:flex;gap:6px">
+                            <button type="button" class="btn btn-sm btn-outline" data-edit-vehicle="${v.id}">Editar</button>
+                            <button type="button" class="btn btn-sm btn-ghost" style="color:var(--crimson)" data-delete-vehicle="${v.id}">Excluir</button>
+                          </div>
+                        </td>
+                      </tr>
+                    `
+                    )
+                    .join('')
+            }
           </tbody>
         </table>
       </div>
@@ -2174,7 +2304,7 @@ function bindManagerEvents() {
       valorHoraPadrao,
       esperaSeparada,
     });
-    saveStore();
+    syncCompanySettings();
     showToast('Parâmetros ANTT salvos e horas extras recalculadas!', 'success');
     render();
   });
@@ -2197,13 +2327,70 @@ function bindManagerEvents() {
     render();
   });
 
-  // Cadastros
-  document.getElementById('btn-new-driver')?.addEventListener('click', () => openNewUserModal());
-  document.getElementById('btn-new-vehicle')?.addEventListener('click', () => openNewVehicleModal());
+  // Cadastros & Nuvem
+  document.getElementById('btn-open-cloud-card')?.addEventListener('click', () => openCloudConfigModal());
+  document.getElementById('btn-open-cloud-banner')?.addEventListener('click', () => openCloudConfigModal());
+
+  document.getElementById('btn-clear-demo-real')?.addEventListener('click', async () => {
+    if (!confirm('Remover os motoristas e batidas de demonstração? Seu acesso Marcos Oliveira (073.855.381-69) e os cadastros reais que você fizer serão mantidos.')) return;
+    const res = await clearDemoDataKeepReal();
+    if (res.ok) {
+      showToast(`Dados demo limpos (${res.removedUsers} perfis e ${res.removedPunches} registros removidos).`, 'success');
+      render();
+    }
+  });
+
+  document.getElementById('btn-new-driver')?.addEventListener('click', () => openNewUserModal(null));
+  document.getElementById('btn-new-vehicle')?.addEventListener('click', () => openNewVehicleModal(null));
+
   document.querySelectorAll('[data-enroll-user]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = getStore().users.find((u) => u.id === btn.dataset.enrollUser);
       if (target) openFaceEnrollModal(target);
+    });
+  });
+
+  document.querySelectorAll('[data-edit-user]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = getStore().users.find((u) => u.id === btn.dataset.editUser);
+      if (target) openNewUserModal(target);
+    });
+  });
+
+  document.querySelectorAll('[data-delete-user]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = getStore().users.find((u) => u.id === btn.dataset.deleteUser);
+      if (!target) return;
+      if (!confirm(`Excluir o colaborador "${target.name}" (${formatCPF(target.cpf)})?`)) return;
+      const res = deleteUser(target.id);
+      if (!res.ok) {
+        showToast(res.error, 'error');
+        return;
+      }
+      showToast(`${target.name} excluído.`, 'success');
+      render();
+    });
+  });
+
+  document.querySelectorAll('[data-edit-vehicle]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = getStore().vehicles.find((v) => v.id === btn.dataset.editVehicle);
+      if (target) openNewVehicleModal(target);
+    });
+  });
+
+  document.querySelectorAll('[data-delete-vehicle]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = getStore().vehicles.find((v) => v.id === btn.dataset.deleteVehicle);
+      if (!target) return;
+      if (!confirm(`Excluir o veículo ${target.plate} (${target.model})?`)) return;
+      const res = deleteVehicle(target.id);
+      if (!res.ok) {
+        showToast(res.error, 'error');
+        return;
+      }
+      showToast(`Veículo ${target.plate} removido.`, 'success');
+      render();
     });
   });
 
@@ -2262,15 +2449,15 @@ function bindManagerEvents() {
     const val = Number(e.target.value);
     const db = getStore();
     db.company.matchThreshold = val;
-    saveStore();
+    syncCompanySettings();
     const disp = document.getElementById('threshold-display');
     if (disp) disp.textContent = `${val}%`;
   });
 
   document.getElementById('btn-reset-demo')?.addEventListener('click', async () => {
-    if (!confirm('Deseja restaurar os dados de demonstração originais do RotaPonto v2?')) return;
+    if (!confirm('Deseja restaurar os dados de demonstração originais do Mahnic RotaPonto v2?')) return;
     await resetDemoData();
-    ui.user = getStore().users.find((u) => u.role === 'gestor') || null;
+    ui.user = getStore().users.find((u) => cleanCPF(u.cpf) === '07385538169') || getStore().users.find((u) => u.role === 'gestor') || null;
     if (ui.user) setSessionUser(ui.user.id);
     showToast('Base de demonstração restaurada!', 'success');
     render();
@@ -2836,12 +3023,15 @@ async function exportReceiptCardPNG(p, company) {
 }
 
 /**
- * Modal CRUD: Novo Colaborador (Motorista / Gestor)
+ * Modal CRUD: Cadastrar ou Editar Colaborador (Motorista / Gestor)
  */
-function openNewUserModal() {
+function openNewUserModal(existing = null) {
+  const isEdit = Boolean(existing);
+  const defaultRate = existing?.hourlyRate || getStore().company.antt?.valorHoraPadrao || 18.5;
+
   openModal(`
     <div class="modal-header">
-      <h3 class="modal-title">Cadastrar Colaborador</h3>
+      <h3 class="modal-title">${isEdit ? 'Editar Colaborador' : 'Cadastrar Novo Motorista / Gestor'}</h3>
       <button type="button" class="modal-close" data-close-modal aria-label="Fechar">&times;</button>
     </div>
     <form id="new-user-form">
@@ -2849,49 +3039,49 @@ function openNewUserModal() {
         <div id="new-user-err" class="form-error hidden"></div>
         <div class="form-group">
           <label class="form-label" for="nu-name">Nome Completo</label>
-          <input id="nu-name" type="text" class="form-control" required placeholder="Ex: Ricardo Almeida Souza" />
+          <input id="nu-name" type="text" class="form-control" required placeholder="Ex: Ricardo Almeida Souza" value="${esc(existing?.name || '')}" />
         </div>
         <div class="form-row">
           <div class="form-group">
             <label class="form-label" for="nu-cpf">CPF</label>
-            <input id="nu-cpf" type="text" inputmode="numeric" class="form-control mono" maxlength="14" required placeholder="000.000.000-00" />
+            <input id="nu-cpf" type="text" inputmode="numeric" class="form-control mono" maxlength="14" required placeholder="000.000.000-00" value="${existing ? formatCPF(existing.cpf) : ''}" />
           </div>
           <div class="form-group">
             <label class="form-label" for="nu-pin">PIN (4–6 dígitos)</label>
-            <input id="nu-pin" type="text" inputmode="numeric" class="form-control mono" maxlength="6" required placeholder="Ex: 4567" />
+            <input id="nu-pin" type="text" inputmode="numeric" class="form-control mono" maxlength="6" required placeholder="Ex: 4567" value="${esc(existing?.pin || '')}" />
           </div>
         </div>
         <div class="form-row">
           <div class="form-group">
             <label class="form-label" for="nu-role">Perfil de Acesso</label>
             <select id="nu-role" class="form-control">
-              <option value="motorista">Motorista</option>
-              <option value="gestor">Gestor de Frota</option>
+              <option value="motorista" ${!existing || existing.role === 'motorista' ? 'selected' : ''}>Motorista</option>
+              <option value="gestor" ${existing?.role === 'gestor' ? 'selected' : ''}>Gestor de Frota</option>
             </select>
           </div>
           <div class="form-group">
             <label class="form-label" for="nu-cnh">Categoria CNH</label>
-            <input id="nu-cnh" type="text" class="form-control" maxlength="3" value="E" />
+            <input id="nu-cnh" type="text" class="form-control" maxlength="3" value="${esc(existing?.cnh || 'E')}" />
           </div>
         </div>
         <div class="form-row">
           <div class="form-group">
             <label class="form-label" for="nu-mat">Matrícula</label>
-            <input id="nu-mat" type="text" class="form-control mono" placeholder="MOT-201" />
+            <input id="nu-mat" type="text" class="form-control mono" placeholder="MOT-201" value="${esc(existing?.matricula || '')}" />
           </div>
           <div class="form-group">
             <label class="form-label" for="nu-rate">Valor-Hora (R$)</label>
-            <input id="nu-rate" type="number" step="0.50" min="1" class="form-control mono" value="${(getStore().company.antt?.valorHoraPadrao || 18.5).toFixed(2)}" />
+            <input id="nu-rate" type="number" step="0.50" min="1" class="form-control mono" value="${Number(defaultRate).toFixed(2)}" />
           </div>
         </div>
         <div class="form-group">
-          <label class="form-label" for="nu-unit">Unidade / Rota</label>
-          <input id="nu-unit" type="text" class="form-control" placeholder="Filial Campinas" />
+          <label class="form-label" for="nu-unit">Unidade / Filial Mahnic</label>
+          <input id="nu-unit" type="text" class="form-control" placeholder="Matriz Mahnic — Aparecida de Goiânia/GO" value="${esc(existing?.unit || 'Matriz Mahnic — Aparecida de Goiânia/GO')}" />
         </div>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-outline" data-close-modal>Cancelar</button>
-        <button type="submit" class="btn btn-primary" style="flex:1">Salvar Colaborador</button>
+        <button type="submit" class="btn btn-primary" style="flex:1">${isEdit ? 'Salvar Alterações' : 'Salvar Colaborador'}</button>
       </div>
     </form>
   `);
@@ -2918,6 +3108,7 @@ function openNewUserModal() {
     }
 
     const res = upsertUser({
+      id: existing?.id || null,
       name: document.getElementById('nu-name').value,
       cpf,
       pin,
@@ -2926,7 +3117,7 @@ function openNewUserModal() {
       matricula: document.getElementById('nu-mat').value,
       hourlyRate: Number(document.getElementById('nu-rate').value) || 18.5,
       unit: document.getElementById('nu-unit').value,
-      phone: '',
+      phone: existing?.phone || '',
     });
 
     if (!res.ok) {
@@ -2935,61 +3126,64 @@ function openNewUserModal() {
       return;
     }
     closeModal();
-    showToast(`${res.user.name} cadastrado com sucesso!`, 'success');
+    showToast(
+      `${res.user.name} ${isEdit ? 'atualizado' : 'cadastrado'} com sucesso${isCloudConfigured() ? ' e sincronizado na nuvem' : ''}!`,
+      'success'
+    );
     render();
   });
 }
 
 /**
- * Modal CRUD: Novo Veículo (Placa Mercosul + Hodômetro)
+ * Modal CRUD: Cadastrar ou Editar Veículo (Placa Mercosul + Hodômetro)
  */
-function openNewVehicleModal() {
+function openNewVehicleModal(existing = null) {
+  const isEdit = Boolean(existing);
+  const vehTypes = ['Carreta Pesada', 'Bitrem', 'Truck / Toco', 'Baú 3/4', 'Frigorífico', 'Furgão Urbano'];
+
   openModal(`
     <div class="modal-header">
-      <h3 class="modal-title">Cadastrar Veículo da Frota</h3>
+      <h3 class="modal-title">${isEdit ? 'Editar Veículo da Frota' : 'Cadastrar Veículo da Frota'}</h3>
       <button type="button" class="modal-close" data-close-modal aria-label="Fechar">&times;</button>
     </div>
     <form id="new-vehicle-form">
       <div class="modal-body">
         <div id="new-veh-err" class="form-error hidden"></div>
         <div style="display:flex;justify-content:center;margin-bottom:14px" id="nv-plate-preview">
-          ${renderMercosulPlateHTML('BRA2E19', 'lg')}
+          ${renderMercosulPlateHTML(existing?.plate || 'BRA2E19', 'lg')}
         </div>
         <div class="form-row">
           <div class="form-group">
             <label class="form-label" for="nv-plate">Placa Mercosul</label>
-            <input id="nv-plate" type="text" class="form-control mono" maxlength="7" required placeholder="EX: BRA2E19" />
+            <input id="nv-plate" type="text" class="form-control mono" maxlength="7" required placeholder="EX: BRA2E19" value="${esc(existing?.plate || '')}" />
           </div>
           <div class="form-group">
-            <label class="form-label" for="nv-odo">Hodômetro Inicial (km)</label>
-            <input id="nv-odo" type="number" inputmode="numeric" class="form-control mono" min="0" required placeholder="Ex: 52400" />
+            <label class="form-label" for="nv-odo">Hodômetro (km)</label>
+            <input id="nv-odo" type="number" inputmode="numeric" class="form-control mono" min="0" required placeholder="Ex: 52400" value="${existing ? existing.odometer : ''}" />
           </div>
         </div>
         <div class="form-group">
           <label class="form-label" for="nv-model">Modelo / Marca</label>
-          <input id="nv-model" type="text" class="form-control" required placeholder="Ex: Mercedes-Benz Actros 2651" />
+          <input id="nv-model" type="text" class="form-control" required placeholder="Ex: DAF XF 530 / Volvo FH 540" value="${esc(existing?.model || '')}" />
         </div>
         <div class="form-row">
           <div class="form-group">
             <label class="form-label" for="nv-type">Categoria</label>
             <select id="nv-type" class="form-control">
-              <option value="Carreta Pesada">Carreta Pesada</option>
-              <option value="Bitrem">Bitrem</option>
-              <option value="Truck / Toco">Truck / Toco</option>
-              <option value="Baú 3/4">Baú 3/4</option>
-              <option value="Frigorífico">Frigorífico</option>
-              <option value="Furgão Urbano">Furgão Urbano</option>
+              ${vehTypes
+                .map((t) => `<option value="${t}" ${existing?.type === t ? 'selected' : ''}>${t}</option>`)
+                .join('')}
             </select>
           </div>
           <div class="form-group">
             <label class="form-label" for="nv-year">Ano</label>
-            <input id="nv-year" type="number" class="form-control mono" value="2025" min="1995" max="2030" />
+            <input id="nv-year" type="number" class="form-control mono" value="${existing?.year || 2025}" min="1995" max="2030" />
           </div>
         </div>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-outline" data-close-modal>Cancelar</button>
-        <button type="submit" class="btn btn-accent" style="flex:1">Salvar Veículo</button>
+        <button type="submit" class="btn btn-accent" style="flex:1">${isEdit ? 'Salvar Alterações' : 'Salvar Veículo'}</button>
       </div>
     </form>
   `);
@@ -3013,6 +3207,7 @@ function openNewVehicleModal() {
     }
 
     const res = upsertVehicle({
+      id: existing?.id || null,
       plate: check.raw,
       model: document.getElementById('nv-model').value,
       type: document.getElementById('nv-type').value,
@@ -3026,7 +3221,192 @@ function openNewVehicleModal() {
       return;
     }
     closeModal();
-    showToast(`Veículo ${res.vehicle.plate} adicionado à frota!`, 'success');
+    showToast(
+      `Veículo ${res.vehicle.plate} ${isEdit ? 'atualizado' : 'adicionado'}${isCloudConfigured() ? ' e sincronizado na nuvem' : ''}!`,
+      'success'
+    );
+    render();
+  });
+}
+
+/**
+ * Modal de Configuração do Banco de Dados na Nuvem (Supabase PostgreSQL)
+ */
+function openCloudConfigModal() {
+  const cfg = getCloudConfig();
+  const status = getCloudSyncStatus();
+
+  openModal(`
+    <div class="modal-header">
+      <div>
+        <h3 class="modal-title">Banco de Dados na Nuvem (Supabase)</h3>
+        <div style="font-size:0.76rem;color:var(--ink-muted)">Sincronização em tempo real entre Gestor e Motoristas</div>
+      </div>
+      <button type="button" class="modal-close" data-close-modal aria-label="Fechar">&times;</button>
+    </div>
+
+    <div class="modal-body">
+      <div class="card" style="background:${status.configured ? 'var(--emerald-soft)' : 'var(--bg)'};margin-bottom:14px;padding:12px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <strong style="color:${status.configured ? 'var(--emerald)' : 'var(--ink)'}">
+            ${status.configured ? '● Conectado ao Supabase' : '○ Modo Local (sem nuvem)'}
+          </strong>
+          ${
+            status.pendingCount > 0
+              ? `<span class="badge badge-amber">${status.pendingCount} pendente(s) na fila offline</span>`
+              : ''
+          }
+        </div>
+        ${
+          status.lastSyncAt
+            ? `<div style="font-size:0.76rem;color:var(--ink-secondary);margin-top:4px">Última sincronização: ${fmtDateTime(status.lastSyncAt)}</div>`
+            : ''
+        }
+        ${
+          status.error
+            ? `<div style="font-size:0.76rem;color:var(--crimson);margin-top:4px">Aviso: ${esc(status.error)}</div>`
+            : ''
+        }
+      </div>
+
+      <div style="font-size:0.8rem;color:var(--ink-secondary);background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:11px 12px;margin-bottom:14px">
+        <strong>Configuração rápida em 3 passos (100% gratuito):</strong>
+        <ol style="margin:6px 0 8px 18px;padding:0;display:flex;flex-direction:column;gap:4px">
+          <li>Crie um projeto gratuito em <a href="https://supabase.com" target="_blank" rel="noopener" style="color:var(--brand);font-weight:700">supabase.com</a>.</li>
+          <li>Abra <strong>SQL Editor → New query</strong>, cole o SQL abaixo e clique em <strong>Run</strong>.</li>
+          <li>Em <strong>Project Settings → API</strong>, copie a <strong>Project URL</strong> e a <strong>anon public key</strong> abaixo.</li>
+        </ol>
+        <button type="button" id="btn-copy-sql" class="btn btn-sm btn-outline btn-block">
+          ${ICONS.fileText} Copiar SQL das Tabelas (Supabase)
+        </button>
+      </div>
+
+      <form id="cloud-config-form">
+        <div id="cloud-err" class="form-error hidden"></div>
+        <div class="form-group">
+          <label class="form-label" for="sb-url">Supabase Project URL</label>
+          <input id="sb-url" type="url" class="form-control mono" placeholder="https://xxxxxxxxxxxx.supabase.co" value="${esc(cfg?.url || '')}" required />
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="sb-key">Supabase Anon Public Key</label>
+          <textarea id="sb-key" rows="3" class="form-control mono" style="font-size:0.76rem;min-height:74px" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6..." required>${esc(cfg?.anonKey || '')}</textarea>
+        </div>
+        <button type="submit" id="btn-test-connect-cloud" class="btn btn-primary btn-block">
+          ${ICONS.shield} Testar e Conectar Banco na Nuvem
+        </button>
+      </form>
+
+      ${
+        status.configured
+          ? `
+            <div style="margin-top:16px;padding-top:14px;border-top:1px dashed var(--border-strong);display:flex;flex-direction:column;gap:8px">
+              <strong style="font-size:0.82rem">Ações da Frota Conectada</strong>
+              <button type="button" id="btn-cloud-copy-fleet-link" class="btn btn-sm btn-accent btn-block">
+                Copiar Link de Acesso para Celular do Motorista (WhatsApp)
+              </button>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button type="button" id="btn-cloud-sync-modal" class="btn btn-sm btn-outline" style="flex:1">Sincronizar Agora</button>
+                <button type="button" id="btn-cloud-upload-local" class="btn btn-sm btn-outline" style="flex:1">Enviar Base Local → Nuvem</button>
+              </div>
+              <button type="button" id="btn-cloud-disconnect" class="btn btn-sm btn-ghost" style="color:var(--crimson)">
+                Desconectar Nuvem (voltar para modo local)
+              </button>
+            </div>
+          `
+          : ''
+      }
+    </div>
+  `);
+
+  document.getElementById('btn-copy-sql')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(SUPABASE_SCHEMA_SQL);
+      showToast('SQL das tabelas copiado! Cole no SQL Editor do Supabase e clique em Run.', 'success');
+    } catch {
+      showToast('Não foi possível copiar automaticamente. O SQL está também no arquivo supabase/schema.sql do GitHub.', 'info');
+    }
+  });
+
+  document.getElementById('cloud-config-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('cloud-err');
+    const btn = document.getElementById('btn-test-connect-cloud');
+    const url = document.getElementById('sb-url').value.trim();
+    const anonKey = document.getElementById('sb-key').value.trim();
+
+    errEl.classList.add('hidden');
+    btn.disabled = true;
+    btn.textContent = 'Testando conexão com Supabase...';
+
+    const test = await testCloudConnection(url, anonKey);
+    if (!test.ok) {
+      errEl.textContent = test.error;
+      errEl.classList.remove('hidden');
+      btn.disabled = false;
+      btn.textContent = 'Testar e Conectar Banco na Nuvem';
+      return;
+    }
+
+    saveCloudConfig({ url, anonKey });
+    btn.textContent = 'Sincronizando base...';
+    const syncRes = await syncWithCloud({ uploadIfEmpty: true });
+    if (!syncRes.ok) {
+      errEl.textContent = syncRes.error;
+      errEl.classList.remove('hidden');
+      btn.disabled = false;
+      btn.textContent = 'Testar e Conectar Banco na Nuvem';
+      return;
+    }
+
+    showToast(
+      syncRes.seededCloud
+        ? 'Banco Supabase conectado e inicializado com sua base Mahnic!'
+        : 'Banco Supabase conectado e sincronizado com sucesso!',
+      'success'
+    );
+    closeModal();
+    render();
+  });
+
+  document.getElementById('btn-cloud-copy-fleet-link')?.addEventListener('click', async () => {
+    const link = generateFleetShareLink();
+    if (!link) return;
+    try {
+      await navigator.clipboard.writeText(link);
+      showToast('Link da frota copiado! Envie no WhatsApp do motorista para conectar o celular dele com 1 toque.', 'success');
+    } catch {
+      prompt('Copie o link abaixo e envie para o celular do motorista:', link);
+    }
+  });
+
+  document.getElementById('btn-cloud-sync-modal')?.addEventListener('click', async () => {
+    const res = await syncWithCloud();
+    if (res.ok) {
+      showToast(`Sincronizado! ${res.usersCount} usuários, ${res.vehiclesCount} veículos, ${res.punchesCount} registros.`, 'success');
+      closeModal();
+      render();
+    } else {
+      showToast(`Erro ao sincronizar: ${res.error}`, 'error');
+    }
+  });
+
+  document.getElementById('btn-cloud-upload-local')?.addEventListener('click', async () => {
+    if (!confirm('Enviar todos os motoristas, veículos e registros salvos localmente neste aparelho para o Supabase?')) return;
+    const res = await uploadLocalDatabaseToCloud();
+    if (res.ok) {
+      showToast('Base local enviada para a nuvem com sucesso!', 'success');
+      closeModal();
+      render();
+    } else {
+      showToast(`Erro ao enviar: ${res.error}`, 'error');
+    }
+  });
+
+  document.getElementById('btn-cloud-disconnect')?.addEventListener('click', () => {
+    if (!confirm('Desconectar a nuvem neste aparelho? Os dados no Supabase continuam salvos lá.')) return;
+    clearCloudConfig();
+    showToast('Desconectado da nuvem — operando em modo local.');
+    closeModal();
     render();
   });
 }

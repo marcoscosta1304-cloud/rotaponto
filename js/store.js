@@ -6,10 +6,30 @@ import { cleanCPF, computeRecordHash, generateUUID } from './crypto.js';
 import { compareFaceDescriptors, DEFAULT_MATCH_THRESHOLD, generateSyntheticPortrait } from './biometrics.js';
 import { normalizePlate } from './mercosul.js';
 import { calculateDriverDayANTT, DEFAULT_ANTT_CONFIG, normalizeAnttConfig } from './antt.js';
+import {
+  absorbCloudConfigFromUrl,
+  deletePunchesByIdsFromCloud,
+  deleteUserFromCloud,
+  deleteVehicleFromCloud,
+  isCloudConfigured,
+  pullFullStateFromCloud,
+  pushAllLocalToCloud,
+  pushPunchToCloud,
+  pushSettingsToCloud,
+  pushUserToCloud,
+  pushVehicleToCloud,
+} from './cloud.js';
 
 const STORAGE_KEY = 'rotaponto_v2_db_v1';
 const SESSION_KEY = 'rotaponto_v2_session_v1';
 const THEME_KEY = 'rotaponto_v2_theme_v1';
+const SYNC_QUEUE_KEY = 'rotaponto_v2_sync_queue_v1';
+
+let syncState = {
+  lastSyncAt: null,
+  syncing: false,
+  error: null,
+};
 
 export const EVENT_TYPES = {
   inicio_jornada: {
@@ -521,6 +541,12 @@ export async function initStore() {
         }
         dbCache = parsed;
         saveStore();
+        absorbCloudConfigFromUrl();
+        if (isCloudConfigured()) {
+          await syncWithCloud({ uploadIfEmpty: true }).catch((err) => {
+            console.warn('Sync inicial offline/falhou:', err);
+          });
+        }
         return dbCache;
       }
     } catch {
@@ -546,6 +572,13 @@ export async function initStore() {
     punches,
   };
   saveStore();
+  // Absorve configuração via link compartilhado (?sb_url=...&sb_key=...) e sincroniza se configurado
+  absorbCloudConfigFromUrl();
+  if (isCloudConfigured()) {
+    await syncWithCloud({ uploadIfEmpty: true }).catch((err) => {
+      console.warn('Sync inicial offline/falhou:', err);
+    });
+  }
   return dbCache;
 }
 
@@ -564,8 +597,225 @@ export function saveStore() {
 
 export async function resetDemoData() {
   localStorage.removeItem(STORAGE_KEY);
+  localStorage.removeItem(SYNC_QUEUE_KEY);
   dbCache = null;
   return initStore();
+}
+
+// ===== Fila Offline & Sincronização Nuvem (Supabase) =====
+
+function readSyncQueue() {
+  try {
+    const raw = localStorage.getItem(SYNC_QUEUE_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeSyncQueue(list) {
+  try {
+    localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(list));
+  } catch {
+    // ignore
+  }
+}
+
+function enqueueSyncOp(op) {
+  if (!isCloudConfigured()) return;
+  const q = readSyncQueue();
+  q.push({ ...op, queuedAt: Date.now() });
+  writeSyncQueue(q);
+}
+
+async function runSingleSyncOp(op) {
+  switch (op.type) {
+    case 'upsert_user':
+      return pushUserToCloud(op.payload);
+    case 'delete_user':
+      return deleteUserFromCloud(op.payload.id);
+    case 'upsert_vehicle':
+      return pushVehicleToCloud(op.payload);
+    case 'delete_vehicle':
+      return deleteVehicleFromCloud(op.payload.id);
+    case 'upsert_punch':
+      return pushPunchToCloud(op.payload);
+    case 'upsert_settings':
+      return pushSettingsToCloud(op.payload.company, op.payload.lastNsr);
+    case 'delete_punches':
+      return deletePunchesByIdsFromCloud(op.payload.ids);
+    default:
+      return null;
+  }
+}
+
+async function pushOrQueue(op) {
+  if (!isCloudConfigured()) return { synced: false };
+  try {
+    await runSingleSyncOp(op);
+    syncState.lastSyncAt = new Date().toISOString();
+    syncState.error = null;
+    return { synced: true };
+  } catch (err) {
+    enqueueSyncOp(op);
+    syncState.error = err.message || 'Offline — salvo na fila local';
+    return { synced: false, queued: true, error: syncState.error };
+  }
+}
+
+export async function flushPendingSyncQueue() {
+  if (!isCloudConfigured()) return { flushed: 0, remaining: 0 };
+  const queue = readSyncQueue();
+  if (queue.length === 0) return { flushed: 0, remaining: 0 };
+
+  const remaining = [];
+  let flushed = 0;
+  for (let i = 0; i < queue.length; i++) {
+    try {
+      await runSingleSyncOp(queue[i]);
+      flushed++;
+    } catch (err) {
+      remaining.push(...queue.slice(i));
+      syncState.error = err.message;
+      break;
+    }
+  }
+  writeSyncQueue(remaining);
+  return { flushed, remaining: remaining.length };
+}
+
+export function getCloudSyncStatus() {
+  return {
+    configured: isCloudConfigured(),
+    lastSyncAt: syncState.lastSyncAt,
+    syncing: syncState.syncing,
+    error: syncState.error,
+    pendingCount: readSyncQueue().length,
+  };
+}
+
+export async function syncWithCloud({ uploadIfEmpty = false } = {}) {
+  if (!isCloudConfigured() || !dbCache) return { ok: false, error: 'Nuvem não configurada.' };
+  syncState.syncing = true;
+  try {
+    await flushPendingSyncQueue();
+    const remote = await pullFullStateFromCloud();
+
+    // Se banco na nuvem ainda está vazio (0 usuários), sobe a base inicial com Marcos + veículos/regras
+    if (remote.users.length === 0 && uploadIfEmpty) {
+      await pushAllLocalToCloud(dbCache);
+      syncState.lastSyncAt = new Date().toISOString();
+      syncState.error = null;
+      return { ok: true, seededCloud: true };
+    }
+
+    if (remote.settings) {
+      dbCache.company.name = remote.settings.company_name || dbCache.company.name;
+      dbCache.company.cnpj = remote.settings.cnpj || dbCache.company.cnpj;
+      dbCache.company.matchThreshold = Number(remote.settings.match_threshold) || dbCache.company.matchThreshold;
+      if (remote.settings.antt_config && Object.keys(remote.settings.antt_config).length > 0) {
+        dbCache.company.antt = normalizeAnttConfig(remote.settings.antt_config);
+      }
+      dbCache.lastNsr = Math.max(Number(dbCache.lastNsr) || 100, Number(remote.settings.last_nsr) || 100);
+    }
+
+    if (remote.users.length > 0) {
+      dbCache.users = remote.users;
+    }
+    if (remote.vehicles.length > 0 || remote.users.length > 0) {
+      dbCache.vehicles = remote.vehicles;
+    }
+    if (remote.punches.length > 0 || remote.users.length > 0) {
+      dbCache.punches = remote.punches;
+      const maxRemoteNsr = remote.punches.reduce((m, p) => Math.max(m, Number(p.nsr) || 0), dbCache.lastNsr || 100);
+      dbCache.lastNsr = maxRemoteNsr;
+    }
+
+    // Garante que o administrador Marcos (07385538169) nunca desapareça se o banco ainda não o tiver
+    if (!dbCache.users.some((u) => cleanCPF(u.cpf) === '07385538169')) {
+      const face = generateSyntheticPortrait('07385538169Marcos Oliveira', 'Marcos Oliveira', { isLiveCapture: false });
+      const marcos = {
+        id: 'usr-admin-marcos',
+        name: 'Marcos Oliveira',
+        cpf: '07385538169',
+        pin: '1304',
+        role: 'gestor',
+        matricula: 'ADM-001',
+        cnh: 'AE',
+        unit: 'Matriz Mahnic — Aparecida de Goiânia/GO',
+        phone: '',
+        isDemoAccount: false,
+        active: true,
+        faceBasePhoto: face.dataUrl,
+        faceDescriptor: face.descriptor,
+        faceEnrolledAt: new Date().toISOString(),
+        faceIsDemo: true,
+      };
+      dbCache.users.unshift(marcos);
+      await pushUserToCloud(marcos).catch(() => {});
+    }
+
+    saveStore();
+    syncState.lastSyncAt = new Date().toISOString();
+    syncState.error = null;
+    return {
+      ok: true,
+      usersCount: dbCache.users.length,
+      vehiclesCount: dbCache.vehicles.length,
+      punchesCount: dbCache.punches.length,
+    };
+  } catch (err) {
+    syncState.error = err.message || 'Falha ao sincronizar com a nuvem.';
+    return { ok: false, error: syncState.error };
+  } finally {
+    syncState.syncing = false;
+  }
+}
+
+export async function uploadLocalDatabaseToCloud() {
+  if (!isCloudConfigured() || !dbCache) return { ok: false, error: 'Nuvem não configurada.' };
+  try {
+    await pushAllLocalToCloud(dbCache);
+    syncState.lastSyncAt = new Date().toISOString();
+    syncState.error = null;
+    return { ok: true };
+  } catch (err) {
+    syncState.error = err.message;
+    return { ok: false, error: err.message };
+  }
+}
+
+export function syncCompanySettings() {
+  if (!dbCache) return;
+  saveStore();
+  pushOrQueue({
+    type: 'upsert_settings',
+    payload: { company: dbCache.company, lastNsr: dbCache.lastNsr },
+  });
+}
+
+/**
+ * Remove motoristas e batidas de demonstração, preservando Marcos (07385538169) e cadastros reais
+ */
+export async function clearDemoDataKeepReal() {
+  if (!dbCache) return { ok: false };
+  const demoUsers = dbCache.users.filter((u) => u.isDemoAccount === true);
+  const demoIds = new Set(demoUsers.map((u) => u.id));
+  const removedPunchIds = dbCache.punches.filter((p) => demoIds.has(p.driverId)).map((p) => p.id);
+
+  dbCache.users = dbCache.users.filter((u) => !demoIds.has(u.id));
+  dbCache.punches = dbCache.punches.filter((p) => !demoIds.has(p.driverId));
+  saveStore();
+
+  if (isCloudConfigured()) {
+    for (const u of demoUsers) {
+      await pushOrQueue({ type: 'delete_user', payload: { id: u.id } });
+    }
+    if (removedPunchIds.length > 0) {
+      await pushOrQueue({ type: 'delete_punches', payload: { ids: removedPunchIds } });
+    }
+  }
+  return { ok: true, removedUsers: demoUsers.length, removedPunches: removedPunchIds.length };
 }
 
 // ===== Sessão & Tema =====
@@ -666,6 +916,7 @@ export async function addPunch({
   // Atualiza hodômetro do veículo se avançou
   if (vehicle && numericOdo > vehicle.odometer) {
     vehicle.odometer = numericOdo;
+    pushOrQueue({ type: 'upsert_vehicle', payload: vehicle });
   }
   // Lembra veículo padrão do motorista
   if (vehicle) {
@@ -673,6 +924,8 @@ export async function addPunch({
   }
 
   saveStore();
+  await pushOrQueue({ type: 'upsert_punch', payload: record });
+  pushOrQueue({ type: 'upsert_settings', payload: { company: db.company, lastNsr: db.lastNsr } });
   return record;
 }
 
@@ -686,6 +939,7 @@ export function updateUserFaceBase(userId, dataUrl, descriptor) {
   user.faceEnrolledAt = new Date().toISOString();
   user.faceIsDemo = false;
   saveStore();
+  pushOrQueue({ type: 'upsert_user', payload: user });
   return user;
 }
 
@@ -697,6 +951,9 @@ export function upsertUser(payload) {
   if (payload.id) {
     const existing = db.users.find((u) => u.id === payload.id);
     if (!existing) return { ok: false, error: 'Colaborador não encontrado.' };
+    if (db.users.some((u) => u.id !== payload.id && cleanCPF(u.cpf) === cpf)) {
+      return { ok: false, error: 'Outro colaborador já utiliza este CPF.' };
+    }
     existing.name = payload.name.trim();
     existing.cpf = cpf;
     if (payload.pin) existing.pin = payload.pin.trim();
@@ -705,8 +962,10 @@ export function upsertUser(payload) {
     existing.cnh = payload.cnh.trim().toUpperCase();
     existing.unit = payload.unit.trim();
     existing.phone = payload.phone.trim();
+    existing.isDemoAccount = false;
     if (payload.hourlyRate !== undefined) existing.hourlyRate = Number(payload.hourlyRate) || db.company.antt.valorHoraPadrao;
     saveStore();
+    pushOrQueue({ type: 'upsert_user', payload: existing });
     return { ok: true, user: existing };
   }
 
@@ -726,10 +985,11 @@ export function upsertUser(payload) {
     role: payload.role || 'motorista',
     matricula: payload.matricula.trim() || `MOT-${Math.floor(200 + Math.random() * 700)}`,
     cnh: (payload.cnh || 'D').trim().toUpperCase(),
-    unit: payload.unit.trim() || 'Base Operacional',
+    unit: payload.unit.trim() || 'Matriz Mahnic — Aparecida de Goiânia/GO',
     phone: payload.phone.trim() || '',
     hourlyRate: Number(payload.hourlyRate) || db.company.antt?.valorHoraPadrao || 18.5,
     defaultVehicleId: db.vehicles[0]?.id || null,
+    isDemoAccount: false,
     active: true,
     faceBasePhoto: face.dataUrl,
     faceDescriptor: face.descriptor,
@@ -738,7 +998,22 @@ export function upsertUser(payload) {
   };
   db.users.push(newUser);
   saveStore();
+  pushOrQueue({ type: 'upsert_user', payload: newUser });
   return { ok: true, user: newUser };
+}
+
+export function deleteUser(userId) {
+  const db = dbCache;
+  const idx = db.users.findIndex((u) => u.id === userId);
+  if (idx === -1) return { ok: false, error: 'Colaborador não encontrado.' };
+  const target = db.users[idx];
+  if (cleanCPF(target.cpf) === '07385538169') {
+    return { ok: false, error: 'O usuário administrador principal não pode ser excluído.' };
+  }
+  db.users.splice(idx, 1);
+  saveStore();
+  pushOrQueue({ type: 'delete_user', payload: { id: userId } });
+  return { ok: true };
 }
 
 export function upsertVehicle(payload) {
@@ -747,6 +1022,9 @@ export function upsertVehicle(payload) {
   if (payload.id) {
     const v = db.vehicles.find((item) => item.id === payload.id);
     if (!v) return { ok: false, error: 'Veículo não encontrado.' };
+    if (db.vehicles.some((item) => item.id !== payload.id && item.plate === plate)) {
+      return { ok: false, error: 'Outro veículo já possui esta placa cadastrada.' };
+    }
     v.plate = plate;
     v.model = payload.model.trim();
     v.type = payload.type.trim();
@@ -754,6 +1032,7 @@ export function upsertVehicle(payload) {
     v.odometer = Number(payload.odometer) || 0;
     v.status = payload.status || 'ativo';
     saveStore();
+    pushOrQueue({ type: 'upsert_vehicle', payload: v });
     return { ok: true, vehicle: v };
   }
 
@@ -765,14 +1044,25 @@ export function upsertVehicle(payload) {
     id: 'veh-' + Date.now(),
     plate,
     model: payload.model.trim(),
-    type: payload.type.trim() || 'Caminhão',
+    type: payload.type.trim() || 'Carreta Pesada',
     year: Number(payload.year) || 2025,
     odometer: Number(payload.odometer) || 0,
     status: 'ativo',
   };
   db.vehicles.push(newVehicle);
   saveStore();
+  pushOrQueue({ type: 'upsert_vehicle', payload: newVehicle });
   return { ok: true, vehicle: newVehicle };
+}
+
+export function deleteVehicle(vehicleId) {
+  const db = dbCache;
+  const idx = db.vehicles.findIndex((v) => v.id === vehicleId);
+  if (idx === -1) return { ok: false, error: 'Veículo não encontrado.' };
+  db.vehicles.splice(idx, 1);
+  saveStore();
+  pushOrQueue({ type: 'delete_vehicle', payload: { id: vehicleId } });
+  return { ok: true };
 }
 
 // ===== Cálculos de Estado e Jornada (Motorista / Frota) =====

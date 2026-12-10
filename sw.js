@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rotaponto-v2-cache-v4';
+const CACHE_NAME = 'rotaponto-v2-cache-v5';
 const ASSETS = [
   './',
   './index.html',
@@ -9,6 +9,8 @@ const ASSETS = [
   './js/gps.js',
   './js/biometrics.js',
   './js/antt.js',
+  './js/cloud-config.js',
+  './js/cloud.js',
   './js/store.js',
   './js/export-csv.js',
   './js/export-pdf.js',
