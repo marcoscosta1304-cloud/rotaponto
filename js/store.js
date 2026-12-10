@@ -5,6 +5,7 @@
 import { cleanCPF, computeRecordHash, generateUUID } from './crypto.js';
 import { compareFaceDescriptors, DEFAULT_MATCH_THRESHOLD, generateSyntheticPortrait } from './biometrics.js';
 import { normalizePlate } from './mercosul.js';
+import { calculateDriverDayANTT, DEFAULT_ANTT_CONFIG, normalizeAnttConfig } from './antt.js';
 
 const STORAGE_KEY = 'rotaponto_v2_db_v1';
 const SESSION_KEY = 'rotaponto_v2_session_v1';
@@ -158,6 +159,7 @@ function createSeedUsers() {
       cnh: 'E',
       unit: 'Rota Sudeste — Anhanguera',
       phone: '(11) 99142-3310',
+      hourlyRate: 21.50,
       defaultVehicleId: 'veh-1',
       active: true,
     },
@@ -171,6 +173,7 @@ function createSeedUsers() {
       cnh: 'D',
       unit: 'Distribuição Urbana — Grande SP',
       phone: '(11) 99408-7721',
+      hourlyRate: 18.50,
       defaultVehicleId: 'veh-3',
       active: true,
     },
@@ -184,6 +187,7 @@ function createSeedUsers() {
       cnh: 'E',
       unit: 'Corredor Sul — Régis Bittencourt',
       phone: '(11) 98220-5590',
+      hourlyRate: 22.00,
       defaultVehicleId: 'veh-2',
       active: true,
     },
@@ -271,7 +275,7 @@ async function createSeedPunches(users, vehicles) {
   const v3 = vehicles.find((v) => v.id === 'veh-3');
 
   const rawEvents = [
-    // Ontem — Carlos Eduardo (jornada completa fechada)
+    // Ontem — Carlos Eduardo (jornada estendida: 8h normais + ~1h15 HE 50% + 1h13 Espera 30%)
     {
       user: mot1, vehicle: v1, eventType: 'inicio_jornada',
       timestamp: isoTodayAt(6, 55, -1), odometer: 248310,
@@ -288,7 +292,7 @@ async function createSeedPunches(users, vehicles) {
       user: mot1, vehicle: v1, eventType: 'carregamento_inicio',
       timestamp: isoTodayAt(9, 32, -1), odometer: 248448,
       gps: { lat: -22.90991, lng: -47.06258, accuracy: 12, source: 'gps', label: 'GPS Ativo (±12m)' },
-      note: 'Descarga NF 88412',
+      note: 'Descarga NF 88412 (Tempo de Espera)',
     },
     {
       user: mot1, vehicle: v1, eventType: 'carregamento_fim',
@@ -310,9 +314,34 @@ async function createSeedPunches(users, vehicles) {
     },
     {
       user: mot1, vehicle: v1, eventType: 'fim_jornada',
-      timestamp: isoTodayAt(16, 40, -1), odometer: 248610,
+      timestamp: isoTodayAt(18, 25, -1), odometer: 248610,
       gps: { lat: -23.51050, lng: -46.74205, accuracy: 8, source: 'gps', label: 'GPS Ativo (±8m)' },
       note: 'Encerramento pátio matriz',
+    },
+    // Ontem — Fernanda Rocha (jornada acima de 10h efetivas -> 2h HE 50% + HE 100% excedente ANTT)
+    {
+      user: mot2, vehicle: v3, eventType: 'inicio_jornada',
+      timestamp: isoTodayAt(6, 20, -1), odometer: 96210,
+      gps: { lat: -23.53210, lng: -46.65120, accuracy: 10, source: 'gps', label: 'GPS Ativo (±10m)' },
+      note: 'Rota Grande SP + Baixada',
+    },
+    {
+      user: mot2, vehicle: v3, eventType: 'refeicao_inicio',
+      timestamp: isoTodayAt(12, 0, -1), odometer: 96335,
+      gps: { lat: -23.69140, lng: -46.55110, accuracy: 11, source: 'gps', label: 'GPS Ativo (±11m)' },
+      note: 'Almoço SBC',
+    },
+    {
+      user: mot2, vehicle: v3, eventType: 'refeicao_fim',
+      timestamp: isoTodayAt(13, 5, -1), odometer: 96335,
+      gps: { lat: -23.69145, lng: -46.55105, accuracy: 9, source: 'gps', label: 'GPS Ativo (±9m)' },
+      note: 'Retorno entregas',
+    },
+    {
+      user: mot2, vehicle: v3, eventType: 'fim_jornada',
+      timestamp: isoTodayAt(18, 15, -1), odometer: 96450,
+      gps: { lat: -23.53215, lng: -46.65115, accuracy: 8, source: 'gps', label: 'GPS Ativo (±8m)' },
+      note: 'Retorno garagem após congestionamento Imigrantes',
     },
     // Hoje — Carlos Eduardo (ativo em direção)
     {
@@ -437,7 +466,16 @@ export async function initStore() {
     try {
       const parsed = JSON.parse(raw);
       if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.vehicles) && Array.isArray(parsed.punches)) {
+        // Migração transparente: garante configuração ANTT e valor-hora em bases já salvas
+        parsed.company = parsed.company || {};
+        parsed.company.antt = normalizeAnttConfig(parsed.company.antt);
+        parsed.users.forEach((u) => {
+          if (u.role === 'motorista' && !u.hourlyRate) {
+            u.hourlyRate = parsed.company.antt.valorHoraPadrao;
+          }
+        });
         dbCache = parsed;
+        saveStore();
         return dbCache;
       }
     } catch {
@@ -450,11 +488,12 @@ export async function initStore() {
   const { punches, lastNsr } = await createSeedPunches(users, vehicles);
 
   dbCache = {
-    version: 2,
+    version: 3,
     company: {
       name: 'RotaPonto Transportes & Logística Ltda.',
       cnpj: '34.812.905/0001-62',
       matchThreshold: DEFAULT_MATCH_THRESHOLD,
+      antt: { ...DEFAULT_ANTT_CONFIG },
     },
     lastNsr,
     users,
@@ -621,6 +660,7 @@ export function upsertUser(payload) {
     existing.cnh = payload.cnh.trim().toUpperCase();
     existing.unit = payload.unit.trim();
     existing.phone = payload.phone.trim();
+    if (payload.hourlyRate !== undefined) existing.hourlyRate = Number(payload.hourlyRate) || db.company.antt.valorHoraPadrao;
     saveStore();
     return { ok: true, user: existing };
   }
@@ -643,6 +683,7 @@ export function upsertUser(payload) {
     cnh: (payload.cnh || 'D').trim().toUpperCase(),
     unit: payload.unit.trim() || 'Base Operacional',
     phone: payload.phone.trim() || '',
+    hourlyRate: Number(payload.hourlyRate) || db.company.antt?.valorHoraPadrao || 18.5,
     defaultVehicleId: db.vehicles[0]?.id || null,
     active: true,
     faceBasePhoto: face.dataUrl,
@@ -707,6 +748,7 @@ export function getDateKey(isoString) {
 
 export function getDriverLiveSummary(driverId) {
   const all = getDriverPunches(driverId);
+  const driverObj = dbCache.users.find((u) => u.id === driverId);
   const last = all.length > 0 ? all[all.length - 1] : null;
   const todayKey = getDateKey(new Date().toISOString());
   const todayPunches = all.filter((p) => getDateKey(p.timestamp) === todayKey);
@@ -733,13 +775,24 @@ export function getDriverLiveSummary(driverId) {
 
   const totals = computeDurations(shiftPunches.length ? shiftPunches : todayPunches, stateId !== 'fora_jornada');
 
-  // Alerta Lei do Motorista: direção contínua > 5h30 (330 min) ou jornada > 10h
+  // Cálculo automático ANTT do dia atual (com interjornada em relação à última saída anterior)
+  const prevExitBeforeToday = [...all]
+    .reverse()
+    .find((p) => getDateKey(p.timestamp) < todayKey && p.eventType === 'fim_jornada');
+  const todayAntt = todayPunches.length
+    ? calculateDriverDayANTT({
+        dateKey: todayKey,
+        dayPunches: todayPunches,
+        prevDayLastExitIso: prevExitBeforeToday ? prevExitBeforeToday.timestamp : null,
+        hourlyRate: driverObj?.hourlyRate || dbCache.company.antt?.valorHoraPadrao,
+        config: dbCache.company.antt,
+      })
+    : null;
+
+  // Alertas de Conformidade ANTT / Lei 13.103 + Biometria
   const alerts = [];
-  if (stateId === 'em_direcao' && totals.drivingMs > 5.5 * 3600000) {
-    alerts.push('Direção contínua acima de 5h30 (Lei 13.103 — pausa recomendada)');
-  }
-  if (totals.workedMs > 10 * 3600000) {
-    alerts.push('Jornada diária acima de 10h');
+  if (todayAntt && todayAntt.violations.length > 0) {
+    alerts.push(...todayAntt.violations);
   }
   if (last && last.biometrics && !last.biometrics.approved) {
     alerts.push(`Último ponto com divergência facial (${last.biometrics.score}%)`);
@@ -753,6 +806,7 @@ export function getDriverLiveSummary(driverId) {
     todayPunches,
     shiftPunches,
     totals,
+    todayAntt,
     alerts,
     activeVehicle: last ? dbCache.vehicles.find((v) => v.plate === last.plate) || null : null,
   };

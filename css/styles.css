@@ -642,12 +642,14 @@ button {
   align-items: center;
   justify-content: center;
   gap: 3px;
-  padding: 6px 4px;
+  padding: 6px 2px;
   border: none;
   background: transparent;
   color: var(--ink-muted);
-  font-size: 0.7rem;
+  font-size: 0.66rem;
   font-weight: 700;
+  line-height: 1.15;
+  text-align: center;
   border-radius: 10px;
   transition: color 0.15s, background 0.15s;
 }

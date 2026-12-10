@@ -1,9 +1,11 @@
 /**
  * RotaPonto v2 — Gerador Nativo de Espelho de Ponto em PDF (PDF 1.4 A4, 100% offline/zero CDN)
+ * Inclui cálculo automático de Horas Extras (HE 50%, HE 100%, Tempo de Espera 30% ANTT / Lei 13.103)
  */
 
 import { formatCPF, sha256Hex } from './crypto.js';
-import { buildTimesheetRows, EVENT_TYPES, formatDuration } from './store.js';
+import { EVENT_TYPES, formatDuration, getDateKey } from './store.js';
+import { calculateDriverDayANTT, formatBRL, normalizeAnttConfig } from './antt.js';
 import { triggerBlobDownload } from './export-csv.js';
 
 // Converte string UTF-8 JS para string literal PDF em WinAnsiEncoding (suporta acentos PT-BR)
@@ -12,7 +14,8 @@ function encodePdfText(input) {
     .replace(/\u2013|\u2014/g, '-')
     .replace(/\u2022/g, '*')
     .replace(/\u00B1/g, '+/-')
-    .replace(/\u2192/g, '->');
+    .replace(/\u2192/g, '->')
+    .replace(/\u00A0/g, ' ');
 
   let out = '';
   for (let i = 0; i < str.length; i++) {
@@ -22,7 +25,6 @@ function encodePdfText(input) {
     } else if (code >= 0x20 && code <= 0x7e) {
       out += str[i];
     } else if (code >= 0xa0 && code <= 0xff) {
-      // WinAnsi compartilha 0xA0..0xFF com ISO-8859-1 (acentos do português)
       out += '\\' + code.toString(8).padStart(3, '0');
     } else {
       out += '?';
@@ -53,7 +55,6 @@ class SimpleA4PDF {
     this.currentOps = [];
   }
 
-  // Converte Y de topo-para-baixo (mais intuitivo) para coordenadas PDF (base-para-topo)
   py(yTop) {
     return (this.height - yTop).toFixed(2);
   }
@@ -93,26 +94,23 @@ class SimpleA4PDF {
   buildBlob() {
     const allPages = this.currentOps.length > 0 ? [...this.pages, this.currentOps] : [...this.pages];
 
-    // Adiciona numeração de páginas no rodapé
     allPages.forEach((ops, idx) => {
-      const label = `RotaPonto v2 - Documento Eletronico Verificavel | Pagina ${idx + 1} de ${allPages.length}`;
+      const label = `RotaPonto v2 - Espelho de Ponto ANTT / Lei 13.103 | Pagina ${idx + 1} de ${allPages.length}`;
       ops.push('0.392 0.455 0.545 rg');
       ops.push(`BT /F1 7.5 Tf 36 22 Td (${encodePdfText(label)}) Tj ET`);
     });
 
-    // Monta estrutura de objetos PDF 1.4
-    // Obj 1: Catalog, Obj 2: Pages, Obj 3: Helvetica (F1), Obj 4: Helvetica-Bold (F2), Obj 5: Courier (F3)
     const objects = [];
     const addObj = (body) => {
       objects.push(body);
       return objects.length;
     };
 
-    addObj(''); // placeholder 1: Catalog
-    addObj(''); // placeholder 2: Pages
-    addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'); // 3: F1
-    addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>'); // 4: F2
-    addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>'); // 5: F3
+    addObj('');
+    addObj('');
+    addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+    addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
+    addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>');
 
     const pageIds = [];
     for (const ops of allPages) {
@@ -128,7 +126,6 @@ class SimpleA4PDF {
     objects[0] = '<< /Type /Catalog /Pages 2 0 R >>';
     objects[1] = `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>`;
 
-    // Serializa em bytes ASCII/Latin-1 puros (garantindo offsets exatos no xref)
     let pdf = '%PDF-1.4\n';
     const offsets = [0];
 
@@ -154,22 +151,73 @@ class SimpleA4PDF {
   }
 }
 
+/**
+ * Monta linhas diárias já calculadas segundo a Jornada Padrão ANTT (agrupadas por motorista + dia)
+ */
+function computeAnttDailyRowsForPdf(punches, driver, company) {
+  const cfg = normalizeAnttConfig(company?.antt);
+  const sorted = [...punches].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+
+  // Agrupa por (driverId + dateKey) para não misturar jornadas de motoristas diferentes no relatório consolidado
+  const byDriver = new Map();
+  for (const p of sorted) {
+    const key = p.driverId || 'single';
+    if (!byDriver.has(key)) byDriver.set(key, []);
+    byDriver.get(key).push(p);
+  }
+
+  const rows = [];
+  for (const [, dPunches] of byDriver.entries()) {
+    const byDay = new Map();
+    for (const p of dPunches) {
+      const dk = getDateKey(p.timestamp);
+      if (!byDay.has(dk)) byDay.set(dk, []);
+      byDay.get(dk).push(p);
+    }
+    let prevExit = null;
+    for (const dk of [...byDay.keys()].sort()) {
+      const list = byDay.get(dk);
+      const calc = calculateDriverDayANTT({
+        dateKey: dk,
+        dayPunches: list,
+        prevDayLastExitIso: prevExit,
+        hourlyRate: driver?.hourlyRate || cfg.valorHoraPadrao,
+        config: cfg,
+      });
+      const lastExit = [...list].reverse().find((p) => p.eventType === 'fim_jornada');
+      prevExit = lastExit ? lastExit.timestamp : list[list.length - 1]?.timestamp || prevExit;
+      rows.push({
+        ...calc,
+        driverName: list[0]?.driverName || driver?.name || '',
+      });
+    }
+  }
+
+  return { rows: rows.sort((a, b) => a.dateKey.localeCompare(b.dateKey)), cfg };
+}
+
 export async function generateTimesheetPDF({ company, driver, punches, periodLabel }) {
   const pdf = new SimpleA4PDF();
   const marginX = 36;
   const contentW = pdf.width - marginX * 2; // 523.28 pt
-  const rows = buildTimesheetRows(punches);
   const sortedPunches = [...punches].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+  const { rows, cfg } = computeAnttDailyRowsForPdf(sortedPunches, driver, company);
 
-  // Calcula totais gerais
-  const totalWorkedMs = rows.reduce((s, r) => s + r.workedMs, 0);
-  const totalMealRestMs = rows.reduce((s, r) => s + r.mealMs + r.restMs, 0);
-  const totalWaitLoadMs = rows.reduce((s, r) => s + r.clientMs + r.loadingMs, 0);
+  // Totais ANTT
+  const totalNormalMs = rows.reduce((s, r) => s + r.normalMs, 0);
+  const totalHe50Ms = rows.reduce((s, r) => s + r.he50Ms, 0);
+  const totalHe100Ms = rows.reduce((s, r) => s + r.he100Ms, 0);
+  const totalEsperaMs = rows.reduce((s, r) => s + r.esperaMs, 0);
+  const totalNightMs = rows.reduce((s, r) => s + r.nightMs, 0);
   const totalKm = rows.reduce((s, r) => s + r.kmDay, 0);
+  const totalCostHe50 = rows.reduce((s, r) => s + r.costHe50, 0);
+  const totalCostHe100 = rows.reduce((s, r) => s + r.costHe100, 0);
+  const totalCostEspera = rows.reduce((s, r) => s + r.costEspera, 0);
+  const totalExtraCost = rows.reduce((s, r) => s + r.totalExtraCost, 0);
+  const totalViolations = rows.reduce((s, r) => s + r.violations.length, 0);
 
-  // Hash consolidado do documento
   const summaryDigest = await sha256Hex(
-    `${company.cnpj}|${driver ? driver.cpf : 'FROTA'}|${periodLabel}|${sortedPunches.map((p) => p.sha256).join(',')}`
+    `${company.cnpj}|${driver ? driver.cpf : 'FROTA'}|${periodLabel}|ANTT|${sortedPunches.map((p) => p.sha256).join(',')}`
   );
 
   // ===== Cabeçalho Institucional =====
@@ -177,9 +225,9 @@ export async function generateTimesheetPDF({ company, driver, punches, periodLab
   pdf.rect(0, 72, pdf.width, 4, { fill: [217, 119, 6] });
 
   pdf.text('ROTAPONTO v2', marginX, 28, { font: 'F2', size: 16, color: [255, 255, 255] });
-  pdf.text('ESPELHO DE PONTO ELETRONICO & CONTROLE DE JORNADA (LEI 13.103 / PORTARIA 671)', marginX, 44, {
+  pdf.text('ESPELHO DE PONTO & APURACAO DE HORAS EXTRAS — JORNADA PADRAO ANTT (LEI 13.103)', marginX, 44, {
     font: 'F1',
-    size: 8.5,
+    size: 8.2,
     color: [203, 213, 225],
   });
   pdf.text(`${company.name}  |  CNPJ: ${company.cnpj}`, marginX, 58, {
@@ -192,7 +240,7 @@ export async function generateTimesheetPDF({ company, driver, punches, periodLab
   pdf.text(`Emitido em: ${emittedAt}`, 410, 28, { font: 'F1', size: 8, color: [226, 232, 240] });
   pdf.text(`Periodo: ${periodLabel}`, 410, 42, { font: 'F2', size: 8.5, color: [255, 255, 255] });
 
-  let y = 92;
+  let y = 90;
 
   // ===== Bloco de Identificação =====
   pdf.rect(marginX, y, contentW, 56, { fill: [248, 250, 252], stroke: [203, 213, 225] });
@@ -200,62 +248,67 @@ export async function generateTimesheetPDF({ company, driver, punches, periodLab
     pdf.text('COLABORADOR / MOTORISTA', marginX + 10, y + 14, { font: 'F2', size: 7.5, color: [100, 116, 139] });
     pdf.text(driver.name, marginX + 10, y + 29, { font: 'F2', size: 12, color: [15, 23, 42] });
     pdf.text(
-      `CPF: ${formatCPF(driver.cpf)}   |   Matricula: ${driver.matricula}   |   CNH: Cat. ${driver.cnh || '-'}   |   Unidade: ${driver.unit || '-'}`,
+      `CPF: ${formatCPF(driver.cpf)}  |  Matr: ${driver.matricula}  |  CNH: ${driver.cnh || '-'}  |  Valor-Hora: ${formatBRL(driver.hourlyRate || cfg.valorHoraPadrao)}`,
       marginX + 10,
       y + 45,
-      { font: 'F1', size: 8.5, color: [51, 65, 85] }
+      { font: 'F1', size: 8.2, color: [51, 65, 85] }
     );
   } else {
-    pdf.text('RELATORIO CONSOLIDADO DA FROTA', marginX + 10, y + 14, { font: 'F2', size: 7.5, color: [100, 116, 139] });
+    pdf.text('RELATORIO CONSOLIDADO DA FROTA — APURACAO ANTT', marginX + 10, y + 14, { font: 'F2', size: 7.5, color: [100, 116, 139] });
     pdf.text('Todos os Motoristas Selecionados', marginX + 10, y + 29, { font: 'F2', size: 12, color: [15, 23, 42] });
     pdf.text(
-      `Total de marcacoes auditadas: ${sortedPunches.length}   |   Dias com registro: ${rows.length}`,
+      `Regra ANTT: Jornada ${cfg.jornadaPadraoMin / 60}h | Teto HE ${cfg.limiteHeDiarioMin / 60}h/dia | HE1 +${cfg.percentualHe1}% | HE2 +${cfg.percentualHe2}% | Espera ${cfg.percentualEspera}%`,
       marginX + 10,
       y + 45,
-      { font: 'F1', size: 8.5, color: [51, 65, 85] }
+      { font: 'F1', size: 8.2, color: [51, 65, 85] }
     );
   }
 
-  y += 68;
+  y += 66;
 
-  // ===== Faixa de Indicadores (KPIs) =====
+  // ===== Faixa de Indicadores ANTT (5 KPIs) =====
   const kpis = [
-    { label: 'DIAS REGISTRADOS', value: `${rows.length} dia(s)` },
-    { label: 'HORAS EFETIVAS', value: formatDuration(totalWorkedMs) },
-    { label: 'REFEICAO / DESCANSO', value: formatDuration(totalMealRestMs) },
-    { label: 'CLIENTE / CARREG.', value: formatDuration(totalWaitLoadMs) },
-    { label: 'KM PERCORRIDOS', value: `${totalKm.toLocaleString('pt-BR')} km` },
+    { label: `NORMAIS (${cfg.jornadaPadraoMin / 60}H/DIA)`, value: formatDuration(totalNormalMs), color: [15, 41, 66] },
+    { label: `HE +${cfg.percentualHe1}% (ANTT)`, value: formatDuration(totalHe50Ms), color: [217, 119, 6] },
+    { label: `HE +${cfg.percentualHe2}% / EXCED.`, value: formatDuration(totalHe100Ms), color: [220, 38, 38] },
+    { label: `ESPERA ${cfg.percentualEspera}%`, value: formatDuration(totalEsperaMs), color: [2, 132, 199] },
+    { label: 'KM PERCORRIDOS', value: `${totalKm.toLocaleString('pt-BR')} km`, color: [5, 150, 105] },
   ];
   const kpiW = (contentW - 24) / 5;
   kpis.forEach((k, idx) => {
     const kx = marginX + idx * (kpiW + 6);
     pdf.rect(kx, y, kpiW, 40, { fill: [255, 255, 255], stroke: [203, 213, 225] });
-    pdf.text(k.label, kx + 7, y + 13, { font: 'F2', size: 6.5, color: [100, 116, 139] });
-    pdf.text(k.value, kx + 7, y + 30, { font: 'F2', size: 11, color: [15, 41, 66] });
+    pdf.text(k.label, kx + 7, y + 13, { font: 'F2', size: 6.4, color: [100, 116, 139] });
+    pdf.text(k.value, kx + 7, y + 30, { font: 'F2', size: 11, color: k.color });
   });
 
-  y += 56;
+  y += 54;
 
-  // ===== Tabela 1: Resumo Diário do Espelho de Ponto =====
-  pdf.text('1. RESUMO DIARIO DE JORNADA E PARADAS', marginX, y, { font: 'F2', size: 10, color: [15, 41, 66] });
+  // ===== Tabela 1: Resumo Diário com Cálculo Automático de Horas Extras ANTT =====
+  pdf.text('1. APURACAO DIARIA DE JORNADA E HORAS EXTRAS (PADRAO ANTT / LEI 13.103)', marginX, y, {
+    font: 'F2',
+    size: 9.5,
+    color: [15, 41, 66],
+  });
   y += 10;
 
   const cols1 = [
-    { title: 'Data', x: marginX + 4, w: 54 },
-    { title: 'Entrada', x: marginX + 60, w: 42 },
-    { title: 'Ref. Ini', x: marginX + 104, w: 42 },
-    { title: 'Ref. Fim', x: marginX + 148, w: 42 },
-    { title: 'Saida', x: marginX + 192, w: 42 },
-    { title: 'Placa', x: marginX + 236, w: 54 },
-    { title: 'KM', x: marginX + 292, w: 40 },
-    { title: 'Horas', x: marginX + 334, w: 42 },
-    { title: 'Paradas / Intervalos', x: marginX + 378, w: 142 },
+    { title: 'Data', x: marginX + 4 },
+    { title: driver ? 'Placa' : 'Motorista', x: marginX + 56 },
+    { title: 'Entr.', x: marginX + 148 },
+    { title: 'Saida', x: marginX + 186 },
+    { title: 'KM', x: marginX + 226 },
+    { title: 'Normal', x: marginX + 260 },
+    { title: `HE ${cfg.percentualHe1}%`, x: marginX + 306 },
+    { title: `HE ${cfg.percentualHe2}%`, x: marginX + 352 },
+    { title: `Esp.${cfg.percentualEspera}%`, x: marginX + 398 },
+    { title: 'Status ANTT', x: marginX + 446 },
   ];
 
   const drawTable1Header = () => {
     pdf.rect(marginX, y, contentW, 18, { fill: [15, 41, 66] });
     cols1.forEach((c) => {
-      pdf.text(c.title, c.x, y + 12, { font: 'F2', size: 7.5, color: [255, 255, 255] });
+      pdf.text(c.title, c.x, y + 12, { font: 'F2', size: 7.2, color: [255, 255, 255] });
     });
     y += 18;
   };
@@ -272,27 +325,77 @@ export async function generateTimesheetPDF({ company, driver, punches, periodLab
     y += 26;
   } else {
     rows.forEach((r, idx) => {
-      if (y > 760) {
+      if (y > 756) {
         pdf.newPage();
         y = 42;
         drawTable1Header();
       }
       const bg = idx % 2 === 0 ? [255, 255, 255] : [248, 250, 252];
       pdf.rect(marginX, y, contentW, 18, { fill: bg, stroke: [226, 232, 240], lineWidth: 0.4 });
-      pdf.text(r.dateBR, cols1[0].x, y + 12, { font: 'F2', size: 7.8 });
-      pdf.text(r.entrada, cols1[1].x, y + 12, { font: 'F3', size: 7.8 });
-      pdf.text(r.refeicaoIni, cols1[2].x, y + 12, { font: 'F3', size: 7.8 });
-      pdf.text(r.refeicaoFim, cols1[3].x, y + 12, { font: 'F3', size: 7.8 });
-      pdf.text(r.saida, cols1[4].x, y + 12, { font: 'F3', size: 7.8 });
-      pdf.text(truncateText(r.plates, 9), cols1[5].x, y + 12, { font: 'F3', size: 7.5 });
-      pdf.text(`${r.kmDay}`, cols1[6].x, y + 12, { font: 'F3', size: 7.8 });
-      pdf.text(r.workedStr, cols1[7].x, y + 12, { font: 'F2', size: 7.8, color: [5, 150, 105] });
-      pdf.text(truncateText(r.stopsText, 30), cols1[8].x, y + 12, { font: 'F1', size: 7.3, color: [71, 85, 105] });
+      pdf.text(r.dateBR, cols1[0].x, y + 12, { font: 'F2', size: 7.4 });
+      pdf.text(
+        truncateText(driver ? r.plates : r.driverName, 17),
+        cols1[1].x,
+        y + 12,
+        { font: driver ? 'F3' : 'F1', size: 7.3 }
+      );
+      pdf.text(r.entrada, cols1[2].x, y + 12, { font: 'F3', size: 7.4 });
+      pdf.text(r.saida, cols1[3].x, y + 12, { font: 'F3', size: 7.4 });
+      pdf.text(`${r.kmDay}`, cols1[4].x, y + 12, { font: 'F3', size: 7.4 });
+      pdf.text(formatDuration(r.normalMs), cols1[5].x, y + 12, { font: 'F3', size: 7.4 });
+      pdf.text(formatDuration(r.he50Ms), cols1[6].x, y + 12, {
+        font: 'F2',
+        size: 7.4,
+        color: r.he50Ms > 0 ? [217, 119, 6] : [100, 116, 139],
+      });
+      pdf.text(formatDuration(r.he100Ms), cols1[7].x, y + 12, {
+        font: 'F2',
+        size: 7.4,
+        color: r.he100Ms > 0 ? [220, 38, 38] : [100, 116, 139],
+      });
+      pdf.text(formatDuration(r.esperaMs), cols1[8].x, y + 12, {
+        font: 'F3',
+        size: 7.4,
+        color: r.esperaMs > 0 ? [2, 132, 199] : [100, 116, 139],
+      });
+      pdf.text(r.compliant ? 'CONFORME' : 'ALERTA ANTT', cols1[9].x, y + 12, {
+        font: 'F2',
+        size: 7.1,
+        color: r.compliant ? [5, 150, 105] : [220, 38, 38],
+      });
       y += 18;
     });
   }
 
-  y += 18;
+  y += 14;
+
+  // ===== Quadro de Fechamento Financeiro / Conformidade ANTT =====
+  if (y > 700) {
+    pdf.newPage();
+    y = 42;
+  }
+  pdf.rect(marginX, y, contentW, 56, { fill: [255, 251, 235], stroke: [217, 119, 6], lineWidth: 0.7 });
+  pdf.text('FECHAMENTO AUTOMATICO DE EXTRAS ANTT (ESTIMATIVA PARA FOLHA / GESTAO)', marginX + 10, y + 14, {
+    font: 'F2',
+    size: 8,
+    color: [146, 64, 14],
+  });
+  pdf.text(
+    `HE +${cfg.percentualHe1}%: ${formatDuration(totalHe50Ms)} (${formatBRL(totalCostHe50)})   |   ` +
+      `HE +${cfg.percentualHe2}%: ${formatDuration(totalHe100Ms)} (${formatBRL(totalCostHe100)})   |   ` +
+      `Espera ${cfg.percentualEspera}%: ${formatDuration(totalEsperaMs)} (${formatBRL(totalCostEspera)})`,
+    marginX + 10,
+    y + 30,
+    { font: 'F1', size: 8, color: [15, 23, 42] }
+  );
+  pdf.text(
+    `Adic. Noturno (22h-05h): ${formatDuration(totalNightMs)}   |   TOTAL EXTRAS ESTIMADO: ${formatBRL(totalExtraCost)}   |   Alertas ANTT: ${totalViolations}`,
+    marginX + 10,
+    y + 45,
+    { font: 'F2', size: 8.2, color: [15, 41, 66] }
+  );
+
+  y += 70;
 
   // ===== Tabela 2: Auditoria Cronológica (NSR + Biometria 1:1 + SHA-256) =====
   if (y > 700) {
@@ -302,7 +405,7 @@ export async function generateTimesheetPDF({ company, driver, punches, periodLab
 
   pdf.text('2. DETALHAMENTO DE MARCACOES, BIOMETRIA FACIAL 1:1 E HASH SHA-256', marginX, y, {
     font: 'F2',
-    size: 10,
+    size: 9.5,
     color: [15, 41, 66],
   });
   y += 10;
@@ -372,9 +475,8 @@ export async function generateTimesheetPDF({ company, driver, punches, periodLab
   });
   pdf.text(summaryDigest, marginX + 10, y + 29, { font: 'F3', size: 7.5, color: [51, 65, 85] });
 
-  y += 72;
+  y += 70;
 
-  // Linhas de assinatura
   pdf.line(marginX + 10, y, marginX + 225, y, [71, 85, 105], 0.8);
   pdf.line(marginX + 295, y, marginX + 510, y, [71, 85, 105], 0.8);
 
@@ -405,6 +507,6 @@ export async function generateTimesheetPDF({ company, driver, punches, periodLab
     ? driver.name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-zA-Z0-9]+/g, '_')
     : 'Frota_Completa';
   const dateTag = new Date().toISOString().slice(0, 10);
-  triggerBlobDownload(blob, `Espelho_Ponto_RotaPonto_${safeName}_${dateTag}.pdf`);
+  triggerBlobDownload(blob, `Espelho_Ponto_ANTT_RotaPonto_${safeName}_${dateTag}.pdf`);
   return { blob, summaryDigest };
 }

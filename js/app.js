@@ -43,13 +43,14 @@ import {
   upsertUser,
   upsertVehicle,
 } from './store.js';
-import { downloadCSV, triggerBlobDownload } from './export-csv.js';
+import { downloadCSV, downloadOvertimeCSV, triggerBlobDownload } from './export-csv.js';
 import { generateTimesheetPDF } from './export-pdf.js';
+import { calculateFleetOvertimeANTT, formatBRL, normalizeAnttConfig } from './antt.js';
 
 // ===== Estado de UI Global =====
 const ui = {
   user: null,
-  tab: 'ponto', // Motorista: ponto | historico | comprovantes | perfil; Gestor: frota | registros | cadastros | relatorios
+  tab: 'ponto', // Motorista: ponto | historico | comprovantes | perfil; Gestor: frota | horas_extras | registros | cadastros | relatorios
   loginRoleHint: 'motorista',
   gps: null,
   gpsLoading: false,
@@ -59,6 +60,7 @@ const ui = {
   noteInput: '',
   // Filtros Gestor
   fleetStatusFilter: 'todos',
+  overtimeDriverId: 'todos',
   auditDriverFilter: 'todos',
   auditEventFilter: 'todos',
   auditBioFilter: 'todos',
@@ -229,6 +231,7 @@ function render() {
   const navItems = isManager
     ? [
         { id: 'frota', label: 'Monitor Frota', icon: ICONS.radar },
+        { id: 'horas_extras', label: 'Horas Extras', icon: ICONS.clock },
         { id: 'registros', label: 'Registros 1:1', icon: ICONS.shield },
         { id: 'cadastros', label: 'Frota & Equipe', icon: ICONS.users },
         { id: 'relatorios', label: 'Relatórios', icon: ICONS.fileText },
@@ -1164,6 +1167,8 @@ function renderManagerTab() {
   switch (ui.tab) {
     case 'frota':
       return renderFleetMonitor();
+    case 'horas_extras':
+      return renderOvertimeANTT();
     case 'registros':
       return renderAuditRecords();
     case 'cadastros':
@@ -1177,6 +1182,7 @@ function renderManagerTab() {
 
 function renderFleetMonitor() {
   const db = getStore();
+  const cfg = normalizeAnttConfig(db.company.antt);
   const drivers = db.users.filter((u) => u.role === 'motorista' && u.active !== false);
   const summaries = drivers.map((d) => ({ driver: d, summary: getDriverLiveSummary(d.id) }));
 
@@ -1210,10 +1216,11 @@ function renderFleetMonitor() {
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;flex-wrap:wrap">
       <div>
         <h2 class="section-heading" style="margin:0">Monitor da Frota ao Vivo</h2>
-        <div style="font-size:0.8rem;color:var(--ink-muted)">${esc(db.company.name)} • Atualização em tempo real</div>
+        <div style="font-size:0.8rem;color:var(--ink-muted)">${esc(db.company.name)} • Jornada Padrão ANTT (${cfg.jornadaPadraoMin / 60}h/dia)</div>
       </div>
-      <div style="display:flex;gap:8px">
-        <button id="btn-fleet-csv-quick" class="btn btn-sm btn-outline">${ICONS.download} Exportar CSV</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button id="btn-fleet-goto-overtime" class="btn btn-sm btn-accent">${ICONS.clock} Horas Extras ANTT</button>
+        <button id="btn-fleet-csv-quick" class="btn btn-sm btn-outline">${ICONS.download} CSV</button>
         <button id="btn-fleet-pdf-quick" class="btn btn-sm btn-primary">${ICONS.fileText} Espelho PDF</button>
       </div>
     </div>
@@ -1262,6 +1269,7 @@ function renderFleetMonitor() {
           : filtered
               .map(({ driver, summary }) => {
                 const last = summary.lastPunch;
+                const antt = summary.todayAntt;
                 const mapsUrl = last?.gps ? getGoogleMapsUrl(last.gps.lat, last.gps.lng) : null;
                 const badgeClass =
                   summary.stateId === 'em_direcao'
@@ -1275,6 +1283,15 @@ function renderFleetMonitor() {
                           : summary.stateId === 'em_carregamento'
                             ? 'badge-orange'
                             : 'badge-slate';
+
+                let anttLiveChip = `<span class="badge badge-emerald">Dentro da jornada ${cfg.jornadaPadraoMin / 60}h ANTT</span>`;
+                if (antt && antt.he100Ms > 0) {
+                  anttLiveChip = `<span class="badge badge-crimson">HE ${cfg.percentualHe1}%: ${formatDuration(antt.he50Ms)} • HE ${cfg.percentualHe2}%: ${formatDuration(antt.he100Ms)}</span>`;
+                } else if (antt && antt.he50Ms > 0) {
+                  anttLiveChip = `<span class="badge badge-amber">Em Hora Extra (+${formatDuration(antt.he50Ms)} HE ${cfg.percentualHe1}%)</span>`;
+                } else if (antt && antt.esperaMs > 0) {
+                  anttLiveChip = `<span class="badge badge-sky">Espera ${cfg.percentualEspera}%: ${formatDuration(antt.esperaMs)}</span>`;
+                }
 
                 return `
                   <article class="fleet-card">
@@ -1294,8 +1311,17 @@ function renderFleetMonitor() {
                       </div>
                       <div style="text-align:right">
                         <div class="mono" style="font-weight:800;font-size:0.88rem">${last ? Number(last.odometer).toLocaleString('pt-BR') + ' km' : '--'}</div>
-                        <div style="font-size:0.74rem;color:var(--ink-muted)">Efetivas: <strong class="mono">${formatDuration(summary.totals.workedMs)}</strong></div>
+                        <div style="font-size:0.74rem;color:var(--ink-muted)">Efetivas: <strong class="mono">${formatDuration(antt ? antt.efetivoMs : summary.totals.workedMs)}</strong></div>
                       </div>
+                    </div>
+
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
+                      ${anttLiveChip}
+                      ${
+                        antt && antt.totalExtraCost > 0
+                          ? `<span class="mono" style="font-size:0.76rem;font-weight:800;color:var(--ink)">${formatBRL(antt.totalExtraCost)}</span>`
+                          : ''
+                      }
                     </div>
 
                     ${
@@ -1311,7 +1337,7 @@ function renderFleetMonitor() {
                                 GPS: ${last.gps ? formatCoords(last.gps) : '--'}
                               </span>
                               <span class="badge ${last.biometrics?.approved ? 'badge-emerald' : 'badge-crimson'}" style="font-size:0.7rem">
-                                1:1 ${last.biometrics?.score.toFixed(1)}%
+                                1:1 • ${last.biometrics?.score.toFixed(1)}%
                               </span>
                             </div>
                           </div>
@@ -1342,6 +1368,275 @@ function renderFleetMonitor() {
               })
               .join('')
       }
+    </div>
+  `;
+}
+
+/**
+ * Painel Administrativo: Cálculo Automático de Horas Extras — Jornada Padrão ANTT (Lei 13.103)
+ */
+function renderOvertimeANTT() {
+  const db = getStore();
+  const cfg = normalizeAnttConfig(db.company.antt);
+  const drivers = db.users.filter((u) => u.role === 'motorista' && u.active !== false);
+
+  const report = calculateFleetOvertimeANTT({
+    users: db.users,
+    punches: db.punches,
+    config: cfg,
+    driverId: ui.overtimeDriverId,
+    startDate: ui.reportStartDate,
+    endDate: ui.reportEndDate,
+  });
+
+  const gt = report.grandTotals;
+
+  return `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;flex-wrap:wrap">
+      <div>
+        <h2 class="section-heading" style="margin:0">Horas Extras Automáticas — Padrão ANTT</h2>
+        <div style="font-size:0.8rem;color:var(--ink-muted)">
+          Lei 13.103 / CLT Art. 235-C • Jornada ${cfg.jornadaPadraoMin / 60}h/dia • Teto HE ${cfg.limiteHeDiarioMin / 60}h/dia ${cfg.cct4h ? '(CCT 4h)' : '(Padrão)'}
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button id="btn-antt-csv" class="btn btn-sm btn-outline">${ICONS.download} CSV Horas Extras</button>
+        <button id="btn-antt-pdf" class="btn btn-sm btn-primary">${ICONS.fileText} Espelho PDF (c/ HE)</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="form-row" style="margin-bottom:10px">
+        <div class="form-group" style="margin-bottom:0">
+          <label class="form-label" for="antt-driver-filter">Motorista</label>
+          <select id="antt-driver-filter" class="form-control">
+            <option value="todos" ${ui.overtimeDriverId === 'todos' ? 'selected' : ''}>Todos os Motoristas (${drivers.length})</option>
+            ${drivers
+              .map(
+                (d) =>
+                  `<option value="${d.id}" ${ui.overtimeDriverId === d.id ? 'selected' : ''}>${esc(d.name)} (${esc(d.matricula)})</option>`
+              )
+              .join('')}
+          </select>
+        </div>
+        <div class="form-row" style="gap:8px">
+          <div class="form-group" style="margin-bottom:0">
+            <label class="form-label" for="antt-start-date">De</label>
+            <input id="antt-start-date" type="date" class="form-control mono" value="${ui.reportStartDate}" />
+          </div>
+          <div class="form-group" style="margin-bottom:0">
+            <label class="form-label" for="antt-end-date">Até</label>
+            <input id="antt-end-date" type="date" class="form-control mono" value="${ui.reportEndDate}" />
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Horas Normais (${cfg.jornadaPadraoMin / 60}h/dia)</div>
+        <div class="kpi-value">${formatDuration(gt.normalMs)}</div>
+        <div class="kpi-sub">${gt.days} dia(s) apurados</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">HE +${cfg.percentualHe1}% (Regulamentar)</div>
+        <div class="kpi-value" style="color:var(--amber)">${formatDuration(gt.he50Ms)}</div>
+        <div class="kpi-sub mono"><strong>${formatBRL(gt.costHe50)}</strong> estimado</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">HE +${cfg.percentualHe2}% (Exced. / Dom)</div>
+        <div class="kpi-value" style="color:var(--crimson)">${formatDuration(gt.he100Ms)}</div>
+        <div class="kpi-sub mono"><strong>${formatBRL(gt.costHe100)}</strong> estimado</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Espera ${cfg.percentualEspera}% (Doca)</div>
+        <div class="kpi-value" style="color:var(--sky)">${formatDuration(gt.esperaMs)}</div>
+        <div class="kpi-sub mono"><strong>${formatBRL(gt.costEspera)}</strong> • Total: ${formatBRL(gt.totalExtraCost)}</div>
+      </div>
+    </div>
+
+    ${
+      gt.violationsCount > 0
+        ? `<div class="alert-pill" style="margin-bottom:14px">
+            ${ICONS.alert}
+            <span><strong>${gt.violationsCount} alerta(s) de conformidade ANTT</strong> detectado(s) no período (verifique teto de HE, direção contínua > 5h30, refeição < 1h ou interjornada < 11h na tabela abaixo).</span>
+          </div>`
+        : `<div class="card" style="background:var(--emerald-soft);border-color:rgba(5,150,105,0.28);color:var(--emerald);font-weight:700;font-size:0.84rem;padding:11px 14px">
+            ✓ Toda a frota filtrada está em conformidade com os limites da Jornada Padrão ANTT no período.
+          </div>`
+    }
+
+    <div class="card">
+      <div class="card-header">
+        <h3 class="card-title">${ICONS.users} Fechamento Consolidado por Motorista</h3>
+        <span class="mono" style="font-size:0.82rem;font-weight:800;color:var(--ink)">Total Extras: ${formatBRL(gt.totalExtraCost)}</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Motorista</th>
+              <th>Valor/h</th>
+              <th>Dias</th>
+              <th>Normais</th>
+              <th>HE ${cfg.percentualHe1}%</th>
+              <th>HE ${cfg.percentualHe2}%</th>
+              <th>Espera ${cfg.percentualEspera}%</th>
+              <th>Noturno</th>
+              <th>Custo Extras</th>
+              <th>ANTT</th>
+              <th>Espelho</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${report.driverSummaries
+              .map(
+                ({ driver, hourlyRate, totals }) => `
+                <tr>
+                  <td>
+                    <div style="font-weight:700">${esc(driver.name)}</div>
+                    <div class="mono" style="font-size:0.72rem;color:var(--ink-muted)">${esc(driver.matricula)} • ${totals.kmTotal} km</div>
+                  </td>
+                  <td class="mono">${formatBRL(hourlyRate)}</td>
+                  <td class="mono">${totals.days}</td>
+                  <td class="mono">${formatDuration(totals.normalMs)}</td>
+                  <td class="mono" style="color:${totals.he50Ms > 0 ? 'var(--amber)' : 'var(--ink-muted)'};font-weight:700">${formatDuration(totals.he50Ms)}</td>
+                  <td class="mono" style="color:${totals.he100Ms > 0 ? 'var(--crimson)' : 'var(--ink-muted)'};font-weight:700">${formatDuration(totals.he100Ms)}</td>
+                  <td class="mono" style="color:${totals.esperaMs > 0 ? 'var(--sky)' : 'var(--ink-muted)'};font-weight:700">${formatDuration(totals.esperaMs)}</td>
+                  <td class="mono">${formatDuration(totals.nightMs)}</td>
+                  <td class="mono"><strong>${formatBRL(totals.totalExtraCost)}</strong></td>
+                  <td>
+                    <span class="badge ${totals.violationsCount === 0 ? 'badge-emerald' : 'badge-crimson'}">
+                      ${totals.violationsCount === 0 ? 'Conforme' : `${totals.violationsCount} alerta(s)`}
+                    </span>
+                  </td>
+                  <td>
+                    <button type="button" class="btn btn-sm btn-outline" data-antt-driver-pdf="${driver.id}">PDF</button>
+                  </td>
+                </tr>
+              `
+              )
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h3 class="card-title">${ICONS.clock} Apuração Diária Detalhada (${report.allDailyRows.length} jornada(s))</h3>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Data</th>
+              <th>Motorista</th>
+              <th>Entr. / Saída</th>
+              <th>Efetivo</th>
+              <th>Normal (${cfg.jornadaPadraoMin / 60}h)</th>
+              <th>HE ${cfg.percentualHe1}%</th>
+              <th>HE ${cfg.percentualHe2}%</th>
+              <th>Espera ${cfg.percentualEspera}%</th>
+              <th>Interj.</th>
+              <th>Extras R$</th>
+              <th>Conformidade ANTT</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              report.allDailyRows.length === 0
+                ? `<tr><td colspan="11" class="empty-state">Nenhuma jornada registrada neste período.</td></tr>`
+                : report.allDailyRows
+                    .map(
+                      (r) => `
+                      <tr>
+                        <td class="mono">
+                          <strong>${r.dateBR}</strong>
+                          ${r.isSunday ? '<div class="badge badge-amber" style="font-size:0.65rem;margin-top:2px">Domingo</div>' : ''}
+                          ${r.isTodayOpen ? '<div class="badge badge-sky" style="font-size:0.65rem;margin-top:2px">Em curso</div>' : ''}
+                        </td>
+                        <td>
+                          <div style="font-weight:700">${esc(r.driverName)}</div>
+                          <div class="mono" style="font-size:0.72rem;color:var(--ink-muted)">${esc(r.plates)} • ${r.kmDay} km</div>
+                        </td>
+                        <td class="mono" style="white-space:nowrap">${r.entrada} → ${r.saida}</td>
+                        <td class="mono"><strong>${formatDuration(r.efetivoMs)}</strong></td>
+                        <td class="mono">${formatDuration(r.normalMs)}</td>
+                        <td class="mono" style="color:${r.he50Ms > 0 ? 'var(--amber)' : 'var(--ink-muted)'};font-weight:700">${formatDuration(r.he50Ms)}</td>
+                        <td class="mono" style="color:${r.he100Ms > 0 ? 'var(--crimson)' : 'var(--ink-muted)'};font-weight:700">${formatDuration(r.he100Ms)}</td>
+                        <td class="mono" style="color:${r.esperaMs > 0 ? 'var(--sky)' : 'var(--ink-muted)'};font-weight:700">${formatDuration(r.esperaMs)}</td>
+                        <td class="mono">${r.interjornadaMs !== null ? formatDuration(r.interjornadaMs) : '--'}</td>
+                        <td class="mono"><strong>${formatBRL(r.totalExtraCost)}</strong></td>
+                        <td>
+                          ${
+                            r.compliant
+                              ? `<span class="badge badge-emerald">Conforme ✓</span>`
+                              : `<div style="display:flex;flex-direction:column;gap:3px">
+                                  ${r.violations.map((v) => `<span class="badge badge-crimson" style="font-size:0.68rem">${esc(v)}</span>`).join('')}
+                                </div>`
+                          }
+                        </td>
+                      </tr>
+                    `
+                    )
+                    .join('')
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h3 class="card-title">${ICONS.shield} Parâmetros da Jornada Padrão ANTT (Lei 13.103 / CLT Art. 235-C)</h3>
+      </div>
+      <form id="antt-config-form">
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label" for="cfg-jornada">Jornada Padrão Diária (horas)</label>
+            <input id="cfg-jornada" type="number" step="0.5" min="4" max="12" class="form-control mono" value="${cfg.jornadaPadraoMin / 60}" />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cfg-cct">Limite Diário de HE (Lei 13.103)</label>
+            <select id="cfg-cct" class="form-control">
+              <option value="false" ${!cfg.cct4h ? 'selected' : ''}>2h00/dia (Padrão ANTT / CLT Art. 235-C)</option>
+              <option value="true" ${cfg.cct4h ? 'selected' : ''}>4h00/dia (Mediante Convenção Coletiva — CCT)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label" for="cfg-he1">Adicional HE Faixa 1 (%)</label>
+            <input id="cfg-he1" type="number" min="50" max="150" class="form-control mono" value="${cfg.percentualHe1}" />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cfg-he2">Adicional HE Excedente / Dom (%)</label>
+            <input id="cfg-he2" type="number" min="50" max="200" class="form-control mono" value="${cfg.percentualHe2}" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label class="form-label" for="cfg-espera">Tempo de Espera Art. 235-C (%)</label>
+            <input id="cfg-espera" type="number" min="0" max="100" class="form-control mono" value="${cfg.percentualEspera}" />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cfg-rate">Valor-Hora Padrão da Frota (R$)</label>
+            <input id="cfg-rate" type="number" step="0.50" min="1" class="form-control mono" value="${cfg.valorHoraPadrao.toFixed(2)}" />
+          </div>
+        </div>
+
+        <div class="form-group" style="display:flex;align-items:center;gap:10px;background:var(--bg);padding:10px 12px;border-radius:10px;border:1px solid var(--border)">
+          <input id="cfg-espera-sep" type="checkbox" ${cfg.esperaSeparada ? 'checked' : ''} style="width:18px;height:18px;accent-color:var(--brand)" />
+          <label for="cfg-espera-sep" style="font-size:0.83rem;font-weight:600;cursor:pointer">
+            Contabilizar paradas de Carregamento/Doca como <strong>Tempo de Espera (${cfg.percentualEspera}% ANTT)</strong> separado das Horas Extras (Art. 235-C §8º)
+          </label>
+        </div>
+
+        <button type="submit" class="btn btn-primary">Salvar e Recalcular Horas Extras ANTT</button>
+      </form>
     </div>
   `;
 }
@@ -1560,6 +1855,7 @@ function renderFleetAndTeam() {
                   <td>
                     <div style="font-weight:600">Cat. ${esc(u.cnh || '-')}</div>
                     <div style="font-size:0.74rem;color:var(--ink-muted)">${esc(u.unit)}</div>
+                    ${u.role === 'motorista' ? `<div class="mono" style="font-size:0.72rem;color:var(--emerald);font-weight:700">${formatBRL(u.hourlyRate || db.company.antt?.valorHoraPadrao)}/h</div>` : ''}
                   </td>
                   <td>
                     <span class="badge ${u.faceIsDemo ? 'badge-slate' : 'badge-emerald'}">
@@ -1632,14 +1928,21 @@ function getFilteredReportPunches() {
 
 function renderReportsTab() {
   const db = getStore();
+  const cfg = normalizeAnttConfig(db.company.antt);
   const drivers = db.users.filter((u) => u.role === 'motorista');
-  const punches = getFilteredReportPunches();
-  const rows = buildTimesheetRows(punches);
-  const totalWorkedMs = rows.reduce((s, r) => s + r.workedMs, 0);
-  const totalKm = rows.reduce((s, r) => s + r.kmDay, 0);
+  const report = calculateFleetOvertimeANTT({
+    users: db.users,
+    punches: db.punches,
+    config: cfg,
+    driverId: ui.reportDriverId,
+    startDate: ui.reportStartDate,
+    endDate: ui.reportEndDate,
+  });
+  const rows = report.allDailyRows;
+  const gt = report.grandTotals;
 
   return `
-    <h2 class="section-heading">Relatórios, CSV &amp; Espelho de Ponto PDF</h2>
+    <h2 class="section-heading">Relatórios, CSV &amp; Espelho de Ponto PDF (Padrão ANTT)</h2>
 
     <div class="card">
       <div class="card-header">
@@ -1671,51 +1974,59 @@ function renderReportsTab() {
       <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px">
         <button id="btn-export-pdf" class="btn btn-primary" style="flex:1">
           ${ICONS.fileText}
-          <span>Baixar Espelho de Ponto PDF</span>
+          <span>Espelho PDF (c/ HE ANTT)</span>
+        </button>
+        <button id="btn-export-overtime-csv" class="btn btn-accent" style="flex:1">
+          ${ICONS.clock}
+          <span>CSV Horas Extras ANTT</span>
         </button>
         <button id="btn-export-csv" class="btn btn-outline" style="flex:1">
           ${ICONS.download}
-          <span>Exportar CSV (Excel PT-BR)</span>
+          <span>CSV Marcações Brutas</span>
         </button>
       </div>
     </div>
 
     <div class="card">
       <div class="card-header">
-        <h3 class="card-title">Prévia do Espelho de Ponto (${rows.length} dia(s) • ${formatDuration(totalWorkedMs)} • ${totalKm} km)</h3>
+        <h3 class="card-title">
+          Prévia do Espelho ANTT (${rows.length} dia(s) • Normais ${formatDuration(gt.normalMs)} • HE ${formatDuration(gt.totalExtraMs)} • ${formatBRL(gt.totalExtraCost)})
+        </h3>
       </div>
       <div class="table-wrap">
         <table class="data-table">
           <thead>
             <tr>
               <th>Data</th>
+              <th>Motorista</th>
               <th>Entrada</th>
-              <th>Ref. Ini</th>
-              <th>Ref. Fim</th>
               <th>Saída</th>
               <th>Placa</th>
               <th>KM</th>
-              <th>Horas</th>
-              <th>Paradas</th>
+              <th>Normal</th>
+              <th>HE ${cfg.percentualHe1}%</th>
+              <th>HE ${cfg.percentualHe2}%</th>
+              <th>Espera</th>
             </tr>
           </thead>
           <tbody>
             ${
               rows.length === 0
-                ? `<tr><td colspan="9" class="empty-state">Nenhum registro no período selecionado.</td></tr>`
+                ? `<tr><td colspan="10" class="empty-state">Nenhum registro no período selecionado.</td></tr>`
                 : rows
                     .map(
                       (r) => `
                       <tr>
                         <td class="mono"><strong>${r.dateBR}</strong></td>
+                        <td>${esc(r.driverName.split(' ').slice(0, 2).join(' '))}</td>
                         <td class="mono">${r.entrada}</td>
-                        <td class="mono">${r.refeicaoIni}</td>
-                        <td class="mono">${r.refeicaoFim}</td>
                         <td class="mono">${r.saida}</td>
                         <td>${renderMercosulPlateHTML(r.plates.split(',')[0]?.trim(), 'sm')}</td>
                         <td class="mono">${r.kmDay}</td>
-                        <td class="mono" style="color:var(--emerald);font-weight:700">${r.workedStr}</td>
-                        <td style="font-size:0.76rem;color:var(--ink-secondary)">${esc(r.stopsText)}</td>
+                        <td class="mono">${formatDuration(r.normalMs)}</td>
+                        <td class="mono" style="color:${r.he50Ms > 0 ? 'var(--amber)' : 'var(--ink-muted)'};font-weight:700">${formatDuration(r.he50Ms)}</td>
+                        <td class="mono" style="color:${r.he100Ms > 0 ? 'var(--crimson)' : 'var(--ink-muted)'};font-weight:700">${formatDuration(r.he100Ms)}</td>
+                        <td class="mono" style="color:${r.esperaMs > 0 ? 'var(--sky)' : 'var(--ink-muted)'};font-weight:700">${formatDuration(r.esperaMs)}</td>
                       </tr>
                     `
                     )
@@ -1745,6 +2056,12 @@ function renderReportsTab() {
 }
 
 function bindManagerEvents() {
+  document.getElementById('btn-fleet-goto-overtime')?.addEventListener('click', () => {
+    ui.tab = 'horas_extras';
+    render();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+
   document.querySelectorAll('[data-fleet-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       ui.fleetStatusFilter = btn.dataset.fleetFilter;
@@ -1769,7 +2086,99 @@ function bindManagerEvents() {
       punches: db.punches,
       periodLabel: `Consolidado ate ${new Date().toLocaleDateString('pt-BR')}`,
     });
-    showToast('Espelho de Ponto PDF consolidado gerado!', 'success');
+    showToast('Espelho de Ponto PDF ANTT gerado!', 'success');
+  });
+
+  // ===== Aba Horas Extras ANTT =====
+  document.getElementById('antt-driver-filter')?.addEventListener('change', (e) => {
+    ui.overtimeDriverId = e.target.value;
+    render();
+  });
+  document.getElementById('antt-start-date')?.addEventListener('change', (e) => {
+    ui.reportStartDate = e.target.value;
+    render();
+  });
+  document.getElementById('antt-end-date')?.addEventListener('change', (e) => {
+    ui.reportEndDate = e.target.value;
+    render();
+  });
+
+  document.getElementById('btn-antt-csv')?.addEventListener('click', () => {
+    const db = getStore();
+    const report = calculateFleetOvertimeANTT({
+      users: db.users,
+      punches: db.punches,
+      config: db.company.antt,
+      driverId: ui.overtimeDriverId,
+      startDate: ui.reportStartDate,
+      endDate: ui.reportEndDate,
+    });
+    if (report.allDailyRows.length === 0) {
+      showToast('Nenhuma jornada no período para exportar.', 'error');
+      return;
+    }
+    downloadOvertimeCSV(report);
+    showToast('CSV de Horas Extras ANTT baixado com sucesso!', 'success');
+  });
+
+  document.getElementById('btn-antt-pdf')?.addEventListener('click', async () => {
+    const db = getStore();
+    const driver = ui.overtimeDriverId !== 'todos' ? db.users.find((u) => u.id === ui.overtimeDriverId) : null;
+    const punches = db.punches.filter((p) => {
+      if (ui.overtimeDriverId !== 'todos' && p.driverId !== ui.overtimeDriverId) return false;
+      const dk = getDateKey(p.timestamp);
+      if (ui.reportStartDate && dk < ui.reportStartDate) return false;
+      if (ui.reportEndDate && dk > ui.reportEndDate) return false;
+      return true;
+    });
+    const periodLabel = `${ui.reportStartDate.split('-').reverse().join('/')} a ${ui.reportEndDate.split('-').reverse().join('/')}`;
+    await generateTimesheetPDF({ company: db.company, driver, punches, periodLabel });
+    showToast('Espelho de Ponto PDF (c/ Horas Extras ANTT) gerado!', 'success');
+  });
+
+  document.querySelectorAll('[data-antt-driver-pdf]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const db = getStore();
+      const target = db.users.find((u) => u.id === btn.dataset.anttDriverPdf);
+      if (!target) return;
+      const punches = db.punches.filter((p) => {
+        if (p.driverId !== target.id) return false;
+        const dk = getDateKey(p.timestamp);
+        if (ui.reportStartDate && dk < ui.reportStartDate) return false;
+        if (ui.reportEndDate && dk > ui.reportEndDate) return false;
+        return true;
+      });
+      const periodLabel = `${ui.reportStartDate.split('-').reverse().join('/')} a ${ui.reportEndDate.split('-').reverse().join('/')}`;
+      await generateTimesheetPDF({ company: db.company, driver: target, punches, periodLabel });
+      showToast(`Espelho PDF ANTT de ${target.name} baixado!`, 'success');
+    });
+  });
+
+  document.getElementById('antt-config-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const db = getStore();
+    const jornadaHoras = Number(document.getElementById('cfg-jornada').value) || 8;
+    const cct4h = document.getElementById('cfg-cct').value === 'true';
+    const percentualHe1 = Number(document.getElementById('cfg-he1').value) || 50;
+    const percentualHe2 = Number(document.getElementById('cfg-he2').value) || 100;
+    const percentualEspera = Number(document.getElementById('cfg-espera').value);
+    const valorHoraPadrao = Number(document.getElementById('cfg-rate').value) || 18.5;
+    const esperaSeparada = document.getElementById('cfg-espera-sep').checked;
+
+    db.company.antt = normalizeAnttConfig({
+      ...db.company.antt,
+      jornadaPadraoMin: Math.round(jornadaHoras * 60),
+      cct4h,
+      limiteHeDiarioMin: cct4h ? 240 : 120,
+      percentualHe1,
+      percentualHe2,
+      percentualEspera: Number.isNaN(percentualEspera) ? 30 : percentualEspera,
+      valorHoraPadrao,
+      esperaSeparada,
+    });
+    saveStore();
+    showToast('Parâmetros ANTT salvos e horas extras recalculadas!', 'success');
+    render();
   });
 
   // Filtros Auditoria
@@ -1814,6 +2223,24 @@ function bindManagerEvents() {
     render();
   });
 
+  document.getElementById('btn-export-overtime-csv')?.addEventListener('click', () => {
+    const db = getStore();
+    const report = calculateFleetOvertimeANTT({
+      users: db.users,
+      punches: db.punches,
+      config: db.company.antt,
+      driverId: ui.reportDriverId,
+      startDate: ui.reportStartDate,
+      endDate: ui.reportEndDate,
+    });
+    if (report.allDailyRows.length === 0) {
+      showToast('Nenhuma jornada no período para exportar.', 'error');
+      return;
+    }
+    downloadOvertimeCSV(report);
+    showToast('CSV de Horas Extras ANTT baixado!', 'success');
+  });
+
   document.getElementById('btn-export-csv')?.addEventListener('click', () => {
     const punches = getFilteredReportPunches();
     if (punches.length === 0) {
@@ -1830,7 +2257,7 @@ function bindManagerEvents() {
     const driver = ui.reportDriverId !== 'todos' ? db.users.find((u) => u.id === ui.reportDriverId) : null;
     const periodLabel = `${ui.reportStartDate.split('-').reverse().join('/')} a ${ui.reportEndDate.split('-').reverse().join('/')}`;
     await generateTimesheetPDF({ company: db.company, driver, punches, periodLabel });
-    showToast('Espelho de Ponto PDF baixado com sucesso!', 'success');
+    showToast('Espelho de Ponto PDF ANTT baixado com sucesso!', 'success');
   });
 
   document.getElementById('threshold-slider')?.addEventListener('input', (e) => {
@@ -2447,9 +2874,13 @@ function openNewUserModal() {
             <input id="nu-mat" type="text" class="form-control mono" placeholder="MOT-201" />
           </div>
           <div class="form-group">
-            <label class="form-label" for="nu-unit">Unidade / Rota</label>
-            <input id="nu-unit" type="text" class="form-control" placeholder="Filial Campinas" />
+            <label class="form-label" for="nu-rate">Valor-Hora (R$)</label>
+            <input id="nu-rate" type="number" step="0.50" min="1" class="form-control mono" value="${(getStore().company.antt?.valorHoraPadrao || 18.5).toFixed(2)}" />
           </div>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="nu-unit">Unidade / Rota</label>
+          <input id="nu-unit" type="text" class="form-control" placeholder="Filial Campinas" />
         </div>
       </div>
       <div class="modal-footer">
@@ -2487,6 +2918,7 @@ function openNewUserModal() {
       role: document.getElementById('nu-role').value,
       cnh: document.getElementById('nu-cnh').value,
       matricula: document.getElementById('nu-mat').value,
+      hourlyRate: Number(document.getElementById('nu-rate').value) || 18.5,
       unit: document.getElementById('nu-unit').value,
       phone: '',
     });
