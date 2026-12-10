@@ -180,9 +180,12 @@ async function sbFetch(path, { method = 'GET', body = null, prefer = '', config 
 
   const headers = {
     apikey: cfg.anonKey,
-    Authorization: `Bearer ${cfg.anonKey}`,
     'Content-Type': 'application/json',
   };
+  // Chaves JWT legadas (eyJ...) usam Authorization Bearer; novas chaves sb_publishable_ usam apenas apikey
+  if (cfg.anonKey.startsWith('eyJ')) {
+    headers.Authorization = `Bearer ${cfg.anonKey}`;
+  }
   if (prefer) headers.Prefer = prefer;
 
   const res = await fetch(`${cfg.url}/rest/v1/${path}`, {

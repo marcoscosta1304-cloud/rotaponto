@@ -3310,12 +3310,12 @@ function openCloudConfigModal() {
       <form id="cloud-config-form">
         <div id="cloud-err" class="form-error hidden"></div>
         <div class="form-group">
-          <label class="form-label" for="sb-url">Supabase Project URL</label>
+          <label class="form-label" for="sb-url">SUPABASE_URL (Project URL)</label>
           <input id="sb-url" type="url" class="form-control mono" placeholder="https://xxxxxxxxxxxx.supabase.co" value="${esc(cfg?.url || '')}" required />
         </div>
         <div class="form-group">
-          <label class="form-label" for="sb-key">Supabase Anon Public Key</label>
-          <textarea id="sb-key" rows="3" class="form-control mono" style="font-size:0.76rem;min-height:74px" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6..." required>${esc(cfg?.anonKey || '')}</textarea>
+          <label class="form-label" for="sb-key">SUPABASE_PUBLISHABLE_KEY (ou Anon Key)</label>
+          <textarea id="sb-key" rows="3" class="form-control mono" style="font-size:0.76rem;min-height:74px" placeholder="sb_publishable_... ou eyJhbGciOiJIUzI1NiIsInR5cCI6..." required>${esc(cfg?.anonKey || '')}</textarea>
         </div>
         <button type="submit" id="btn-test-connect-cloud" class="btn btn-primary btn-block">
           ${ICONS.shield} Testar e Conectar Banco na Nuvem
