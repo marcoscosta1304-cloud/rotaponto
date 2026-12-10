@@ -420,7 +420,6 @@ function renderLoginScreen() {
                 autocomplete="username"
                 class="form-control mono"
                 placeholder="Digite seu CPF"
-                maxlength="14"
                 required
               />
             </div>
@@ -2478,15 +2477,22 @@ function bindManagerEvents() {
 // MODAIS: CÂMERA 1:1, CADASTRO FACIAL, COMPROVANTE SHA-256, CRUD
 // ==========================================================================
 
-function openModal(html) {
+function openModal(html, { closeOnBackdrop = false } = {}) {
   stopActiveCamera();
   const root = document.getElementById('modal-root');
   root.innerHTML = `<div class="modal-sheet" role="dialog" aria-modal="true">${html}</div>`;
   root.classList.remove('hidden');
   root.setAttribute('aria-hidden', 'false');
 
+  let startedOnBackdrop = false;
+  root.onpointerdown = (e) => {
+    startedOnBackdrop = e.target === root;
+  };
   root.onclick = (e) => {
-    if (e.target === root) closeModal();
+    if (closeOnBackdrop && startedOnBackdrop && e.target === root) {
+      closeModal();
+    }
+    startedOnBackdrop = false;
   };
   root.querySelectorAll('[data-close-modal]').forEach((btn) => {
     btn.addEventListener('click', closeModal);
@@ -3053,7 +3059,7 @@ function openNewUserModal(existing = null) {
         <div class="form-row">
           <div class="form-group">
             <label class="form-label" for="nu-cpf">CPF</label>
-            <input id="nu-cpf" type="text" inputmode="numeric" class="form-control mono" maxlength="14" required placeholder="000.000.000-00" value="${existing ? formatCPF(existing.cpf) : ''}" />
+            <input id="nu-cpf" type="text" inputmode="numeric" class="form-control mono" required placeholder="000.000.000-00" value="${existing ? formatCPF(existing.cpf) : ''}" />
           </div>
           <div class="form-group">
             <label class="form-label" for="nu-pin">PIN (4–6 dígitos)</label>
