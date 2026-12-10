@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rotaponto-v2-cache-v3';
+const CACHE_NAME = 'rotaponto-v2-cache-v4';
 const ASSETS = [
   './',
   './index.html',
@@ -13,6 +13,8 @@ const ASSETS = [
   './js/export-csv.js',
   './js/export-pdf.js',
   './js/app.js',
+  './assets/mahnic-logo.png',
+  './assets/mahnic-wide.png',
   './assets/icon.svg',
   './assets/icon-192.png',
   './assets/icon-512.png'
@@ -36,7 +38,6 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
 
-  // Cache-first for same-origin app assets, network-first for fonts/external
   if (url.origin === self.location.origin) {
     event.respondWith(
       caches.match(event.request).then((cached) => {

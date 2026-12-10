@@ -220,15 +220,15 @@ export async function generateTimesheetPDF({ company, driver, punches, periodLab
     `${company.cnpj}|${driver ? driver.cpf : 'FROTA'}|${periodLabel}|ANTT|${sortedPunches.map((p) => p.sha256).join(',')}`
   );
 
-  // ===== Cabeçalho Institucional =====
-  pdf.rect(0, 0, pdf.width, 72, { fill: [15, 41, 66] });
+  // ===== Cabeçalho Institucional Mahnic =====
+  pdf.rect(0, 0, pdf.width, 72, { fill: [0, 90, 43] });
   pdf.rect(0, 72, pdf.width, 4, { fill: [217, 119, 6] });
 
-  pdf.text('ROTAPONTO v2', marginX, 28, { font: 'F2', size: 16, color: [255, 255, 255] });
+  pdf.text('MAHNIC  |  ROTAPONTO v2', marginX, 28, { font: 'F2', size: 15, color: [255, 255, 255] });
   pdf.text('ESPELHO DE PONTO & APURACAO DE HORAS EXTRAS — JORNADA PADRAO ANTT (LEI 13.103)', marginX, 44, {
     font: 'F1',
     size: 8.2,
-    color: [203, 213, 225],
+    color: [209, 250, 229],
   });
   pdf.text(`${company.name}  |  CNPJ: ${company.cnpj}`, marginX, 58, {
     font: 'F1',

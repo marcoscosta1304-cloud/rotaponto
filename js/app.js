@@ -249,9 +249,9 @@ function render() {
     <div class="shell-layout">
       <header class="topbar">
         <div class="topbar-left">
-          <img src="./assets/icon.svg" alt="RotaPonto" class="topbar-brand-icon" />
+          <img src="./assets/mahnic-logo.png" alt="Mahnic" class="topbar-brand-icon" />
           <div class="topbar-title-wrap">
-            <h1 class="topbar-title">RotaPonto v2</h1>
+            <h1 class="topbar-title">Mahnic • RotaPonto v2</h1>
             <div class="topbar-sub">${esc(ui.user.name)} • ${esc(ui.user.matricula)}</div>
           </div>
         </div>
@@ -272,7 +272,7 @@ function render() {
         ui.deferredInstallPrompt
           ? `
             <div class="install-banner">
-              <span><strong>Instale o RotaPonto v2</strong> na tela inicial do celular para acesso rápido offline.</span>
+              <span><strong>Instale o Mahnic RotaPonto v2</strong> na tela inicial do celular para acesso rápido offline.</span>
               <button id="btn-install-pwa" class="btn btn-sm btn-accent">Instalar App</button>
             </div>
           `
@@ -321,18 +321,16 @@ function render() {
 // ===== Tela de Login (CPF + PIN separando Modo Motorista e Painel Gestor) =====
 function renderLoginScreen() {
   const db = getStore();
-  const drivers = db.users.filter((u) => u.role === 'motorista');
-  const managers = db.users.filter((u) => u.role === 'gestor');
+  const demoDrivers = db.users.filter((u) => u.role === 'motorista' && u.isDemoAccount !== false);
+  const demoManagers = db.users.filter((u) => u.role === 'gestor' && u.isDemoAccount !== false);
 
   return `
     <div class="login-page">
       <div class="login-card">
         <div class="login-header">
-          <img src="./assets/icon.svg" alt="RotaPonto v2" />
-          <div>
-            <h1>RotaPonto v2</h1>
-            <p>Ponto Facial 1:1, GPS &amp; Controle de Jornada</p>
-          </div>
+          <img src="./assets/mahnic-wide.png" alt="Mahnic Soluções Logísticas" class="login-header-logo" />
+          <h1>RotaPonto v2 • Mahnic</h1>
+          <p>Ponto Facial 1:1, GPS &amp; Jornada Padrão ANTT</p>
         </div>
 
         <div class="login-body">
@@ -390,7 +388,7 @@ function renderLoginScreen() {
           <div class="demo-quick-box">
             <p class="demo-quick-title">Acesso Rápido de Demonstração (1 toque)</p>
             <div class="demo-grid">
-              ${(ui.loginRoleHint === 'gestor' ? [...managers, drivers[0]] : [...drivers.slice(0, 3), managers[0]])
+              ${(ui.loginRoleHint === 'gestor' ? [...demoManagers, demoDrivers[0]] : [...demoDrivers.slice(0, 3), demoManagers[0]])
                 .filter(Boolean)
                 .map(
                   (u) => `
@@ -2724,7 +2722,11 @@ async function exportReceiptCardPNG(p, company) {
       img.src = src;
     });
 
-  const [baseImg, liveImg] = await Promise.all([loadImage(p.basePhoto), loadImage(p.livePhoto)]);
+  const [baseImg, liveImg, logoImg] = await Promise.all([
+    loadImage(p.basePhoto),
+    loadImage(p.livePhoto),
+    loadImage('./assets/mahnic-logo.png'),
+  ]);
   const W = 720;
   const H = 860;
   const c = document.createElement('canvas');
@@ -2736,18 +2738,22 @@ async function exportReceiptCardPNG(p, company) {
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, W, H);
 
-  // Cabeçalho Navy
-  ctx.fillStyle = '#0F2942';
+  // Cabeçalho Verde Mahnic
+  ctx.fillStyle = '#005A2B';
   ctx.fillRect(0, 0, W, 112);
   ctx.fillStyle = '#D97706';
   ctx.fillRect(0, 112, W, 6);
 
+  if (logoImg) {
+    ctx.drawImage(logoImg, W - 114, 16, 82, 82);
+  }
+
   ctx.fillStyle = '#FFFFFF';
-  ctx.font = 'bold 28px sans-serif';
-  ctx.fillText('RotaPonto v2 — Comprovante de Ponto', 32, 50);
-  ctx.fillStyle = '#CBD5E1';
+  ctx.font = 'bold 26px sans-serif';
+  ctx.fillText('Mahnic • Comprovante de Ponto', 32, 48);
+  ctx.fillStyle = '#D1FAE5';
   ctx.font = '16px sans-serif';
-  ctx.fillText(`${company.name} • CNPJ ${company.cnpj}`, 32, 78);
+  ctx.fillText(`${company.name} • CNPJ ${company.cnpj}`, 32, 76);
   ctx.fillStyle = '#FCD34D';
   ctx.font = 'bold 16px monospace';
   ctx.fillText(`NSR ${String(p.nsr).padStart(6, '0')}  |  ${fmtDateTime(p.timestamp)}`, 32, 100);

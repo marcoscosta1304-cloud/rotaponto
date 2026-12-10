@@ -15,9 +15,9 @@
   --ink-secondary: #475569;
   --ink-muted: #64748B;
 
-  --brand: #0F2942;
-  --brand-hover: #173A5C;
-  --brand-soft: #E8F0F8;
+  --brand: #005A2B;
+  --brand-hover: #004521;
+  --brand-soft: #E6F4EC;
   --accent: #D97706;
   --accent-bright: #F59E0B;
   --accent-soft: #FEF3C7;
@@ -64,9 +64,9 @@
   --ink-secondary: #CBD5E1;
   --ink-muted: #94A3B8;
 
-  --brand: #1E3A5F;
-  --brand-hover: #274B7A;
-  --brand-soft: #162B45;
+  --brand: #057A40;
+  --brand-hover: #06944E;
+  --brand-soft: rgba(5, 122, 64, 0.20);
   --accent: #F59E0B;
   --accent-bright: #FBBF24;
   --accent-soft: rgba(245, 158, 11, 0.16);
@@ -138,7 +138,7 @@ button {
 }
 
 .boot-logo img {
-  border-radius: 14px;
+  border-radius: 16px;
   box-shadow: var(--shadow-md);
 }
 
@@ -150,11 +150,11 @@ button {
   justify-content: center;
   align-items: center;
   padding: 20px 16px 32px;
-  background: linear-gradient(165deg, #0F2942 0%, #0A1B2E 42%, var(--bg) 42.1%, var(--bg) 100%);
+  background: linear-gradient(165deg, #005A2B 0%, #003A1B 42%, var(--bg) 42.1%, var(--bg) 100%);
 }
 
 [data-theme="dark"] .login-page {
-  background: linear-gradient(165deg, #0F2942 0%, #081321 42%, var(--bg) 42.1%, var(--bg) 100%);
+  background: linear-gradient(165deg, #004E25 0%, #002D15 42%, var(--bg) 42.1%, var(--bg) 100%);
 }
 
 .login-card {
@@ -168,34 +168,36 @@ button {
 }
 
 .login-header {
-  background: #0F2942;
+  background: #005A2B;
   color: #FFFFFF;
-  padding: 24px 24px 20px;
+  padding: 20px 24px 18px;
   border-bottom: 3px solid #D97706;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 14px;
+  text-align: center;
+  gap: 8px;
 }
 
-.login-header img {
-  width: 48px;
-  height: 48px;
-  border-radius: 12px;
-  flex-shrink: 0;
+.login-header-logo {
+  height: 62px;
+  width: auto;
+  object-fit: contain;
+  border-radius: 8px;
 }
 
 .login-header h1 {
   margin: 0;
-  font-size: 1.35rem;
+  font-size: 1.15rem;
   font-weight: 800;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.015em;
   line-height: 1.2;
 }
 
 .login-header p {
-  margin: 3px 0 0;
-  font-size: 0.82rem;
-  color: #CBD5E1;
+  margin: 0;
+  font-size: 0.78rem;
+  color: #D1FAE5;
 }
 
 .login-body {
@@ -397,12 +399,12 @@ button {
 }
 
 .btn-primary {
-  background: #0F2942;
+  background: #005A2B;
   color: #FFFFFF;
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: #173A5C;
+  background: #004521;
 }
 
 .btn-accent {
@@ -464,7 +466,7 @@ button {
   top: 0;
   z-index: 40;
   height: var(--header-h);
-  background: #0F2942;
+  background: #005A2B;
   color: #FFFFFF;
   border-bottom: 2px solid #D97706;
   padding: 0 16px;
@@ -701,7 +703,7 @@ button {
 
 /* ===== Driver Status Hero ===== */
 .status-hero {
-  background: #0F2942;
+  background: #005A2B;
   color: #FFFFFF;
   border-radius: var(--radius-lg);
   padding: 18px;
@@ -1154,9 +1156,9 @@ button {
 }
 
 .chip-btn.active {
-  background: #0F2942;
+  background: #005A2B;
   color: #FFFFFF;
-  border-color: #0F2942;
+  border-color: #005A2B;
 }
 
 /* Data Tables (responsive wrapper) */
@@ -1337,7 +1339,7 @@ button {
 
 /* ===== Receipt Modal (Side-by-Side 1:1 + SHA-256) ===== */
 .receipt-banner {
-  background: #0F2942;
+  background: #005A2B;
   color: #FFFFFF;
   padding: 14px 16px;
   border-radius: var(--radius-sm);

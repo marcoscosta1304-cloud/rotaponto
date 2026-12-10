@@ -138,15 +138,29 @@ let dbCache = null;
 function createSeedUsers() {
   const specs = [
     {
-      id: 'usr-gestor-1',
+      id: 'usr-admin-marcos',
       name: 'Marcos Oliveira',
+      cpf: '07385538169',
+      pin: '1304',
+      role: 'gestor',
+      matricula: 'ADM-001',
+      cnh: 'AE',
+      unit: 'Matriz Mahnic — Aparecida de Goiânia/GO',
+      phone: '',
+      isDemoAccount: false,
+      active: true,
+    },
+    {
+      id: 'usr-gestor-1',
+      name: 'Gestor Frota (Demo)',
       cpf: '52998224725',
       pin: '0000',
       role: 'gestor',
       matricula: 'GES-001',
       cnh: 'AE',
-      unit: 'Matriz Logística — São Paulo/SP',
-      phone: '(11) 98765-0001',
+      unit: 'Matriz Mahnic — Aparecida de Goiânia/GO',
+      phone: '(62) 3269-1300',
+      isDemoAccount: true,
       active: true,
     },
     {
@@ -157,10 +171,11 @@ function createSeedUsers() {
       role: 'motorista',
       matricula: 'MOT-104',
       cnh: 'E',
-      unit: 'Rota Sudeste — Anhanguera',
-      phone: '(11) 99142-3310',
+      unit: 'Matriz Mahnic — Aparecida de Goiânia/GO',
+      phone: '(62) 99142-3310',
       hourlyRate: 21.50,
       defaultVehicleId: 'veh-1',
+      isDemoAccount: true,
       active: true,
     },
     {
@@ -171,10 +186,11 @@ function createSeedUsers() {
       role: 'motorista',
       matricula: 'MOT-108',
       cnh: 'D',
-      unit: 'Distribuição Urbana — Grande SP',
-      phone: '(11) 99408-7721',
+      unit: 'Filial Mahnic — Pirassununga/SP',
+      phone: '(19) 99408-7721',
       hourlyRate: 18.50,
       defaultVehicleId: 'veh-3',
+      isDemoAccount: true,
       active: true,
     },
     {
@@ -185,10 +201,11 @@ function createSeedUsers() {
       role: 'motorista',
       matricula: 'MOT-112',
       cnh: 'E',
-      unit: 'Corredor Sul — Régis Bittencourt',
-      phone: '(11) 98220-5590',
+      unit: 'Filial Mahnic — Anápolis/GO',
+      phone: '(62) 98220-5590',
       hourlyRate: 22.00,
       defaultVehicleId: 'veh-2',
+      isDemoAccount: true,
       active: true,
     },
   ];
@@ -466,14 +483,42 @@ export async function initStore() {
     try {
       const parsed = JSON.parse(raw);
       if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.vehicles) && Array.isArray(parsed.punches)) {
-        // Migração transparente: garante configuração ANTT e valor-hora em bases já salvas
+        // Migração transparente: garante configuração ANTT, marca Mahnic e usuário Marcos (073.855.381-69)
         parsed.company = parsed.company || {};
+        if (!parsed.company.name || parsed.company.name.startsWith('RotaPonto Transportes')) {
+          parsed.company.name = 'Mahnic Soluções Logísticas Ltda.';
+          parsed.company.cnpj = '01.657.287/0001-90';
+        }
         parsed.company.antt = normalizeAnttConfig(parsed.company.antt);
         parsed.users.forEach((u) => {
           if (u.role === 'motorista' && !u.hourlyRate) {
             u.hourlyRate = parsed.company.antt.valorHoraPadrao;
           }
+          if (u.id === 'usr-gestor-1' && cleanCPF(u.cpf) === '52998224725') {
+            u.name = 'Gestor Frota (Demo)';
+            u.isDemoAccount = true;
+          }
         });
+        if (!parsed.users.some((u) => cleanCPF(u.cpf) === '07385538169')) {
+          const face = generateSyntheticPortrait('07385538169Marcos Oliveira', 'Marcos Oliveira', { isLiveCapture: false });
+          parsed.users.unshift({
+            id: 'usr-admin-marcos',
+            name: 'Marcos Oliveira',
+            cpf: '07385538169',
+            pin: '1304',
+            role: 'gestor',
+            matricula: 'ADM-001',
+            cnh: 'AE',
+            unit: 'Matriz Mahnic — Aparecida de Goiânia/GO',
+            phone: '',
+            isDemoAccount: false,
+            active: true,
+            faceBasePhoto: face.dataUrl,
+            faceDescriptor: face.descriptor,
+            faceEnrolledAt: new Date().toISOString(),
+            faceIsDemo: true,
+          });
+        }
         dbCache = parsed;
         saveStore();
         return dbCache;
@@ -488,10 +533,10 @@ export async function initStore() {
   const { punches, lastNsr } = await createSeedPunches(users, vehicles);
 
   dbCache = {
-    version: 3,
+    version: 4,
     company: {
-      name: 'RotaPonto Transportes & Logística Ltda.',
-      cnpj: '34.812.905/0001-62',
+      name: 'Mahnic Soluções Logísticas Ltda.',
+      cnpj: '01.657.287/0001-90',
       matchThreshold: DEFAULT_MATCH_THRESHOLD,
       antt: { ...DEFAULT_ANTT_CONFIG },
     },

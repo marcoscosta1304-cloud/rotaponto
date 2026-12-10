@@ -1,13 +1,13 @@
 {
-  "name": "RotaPonto v2 — Ponto Facial & Gestão de Frota",
-  "short_name": "RotaPonto v2",
-  "description": "PWA de registro de ponto facial 1:1 com GPS, placa Mercosul, hodômetro, paradas de jornada, monitor da frota, comprovante SHA-256 e Espelho de Ponto PDF.",
+  "name": "Mahnic RotaPonto v2 — Ponto Facial & Frota",
+  "short_name": "Mahnic Ponto",
+  "description": "PWA Mahnic Soluções Logísticas de ponto facial 1:1 com GPS, placa Mercosul, hodômetro, horas extras ANTT, comprovante SHA-256 e Espelho de Ponto PDF.",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait-primary",
-  "background_color": "#0F2942",
-  "theme_color": "#0F2942",
+  "background_color": "#005A2B",
+  "theme_color": "#005A2B",
   "lang": "pt-BR",
   "categories": ["business", "productivity", "navigation"],
   "icons": [
@@ -22,12 +22,6 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any maskable"
-    },
-    {
-      "src": "./assets/icon.svg",
-      "sizes": "any",
-      "type": "image/svg+xml",
-      "purpose": "any"
     }
   ]
 }
