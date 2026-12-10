@@ -873,7 +873,7 @@ function renderPunchTimelineItem(p) {
           <span class="mono">${Number(p.odometer).toLocaleString('pt-BR')} km</span>
           <span>•</span>
           <span class="badge ${matchOk ? 'badge-emerald' : 'badge-crimson'}" style="padding:1px 6px;font-size:0.68rem">
-            1:1 ${p.biometrics ? p.biometrics.score.toFixed(1) : '0'}%
+            1:1 • ${p.biometrics ? p.biometrics.score.toFixed(1) : '0'}%
           </span>
         </div>
         ${p.note ? `<div style="font-size:0.76rem;color:var(--ink-secondary);margin-top:3px">${esc(p.note)}</div>` : ''}

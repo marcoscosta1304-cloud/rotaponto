@@ -1484,7 +1484,7 @@ button {
 /* ===== Toast ===== */
 .toast-container {
   position: fixed;
-  top: 70px;
+  bottom: calc(var(--nav-bottom-h) + 14px + env(safe-area-inset-bottom));
   right: 14px;
   left: 14px;
   z-index: 200;
