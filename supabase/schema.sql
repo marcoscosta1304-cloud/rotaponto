@@ -98,6 +98,9 @@ DROP POLICY IF EXISTS "rp_punches_all" ON public.rp_punches;
 CREATE POLICY "rp_punches_all" ON public.rp_punches FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
 
 -- Garante registro inicial de configurações da Mahnic
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
+GRANT ALL ON TABLE public.rp_settings, public.rp_users, public.rp_vehicles, public.rp_punches TO anon, authenticated;
+
 INSERT INTO public.rp_settings (id, company_name, cnpj, match_threshold, last_nsr)
 VALUES ('main', 'Mahnic Soluções Logísticas Ltda.', '01.657.287/0001-90', 72, 100)
 ON CONFLICT (id) DO NOTHING;
