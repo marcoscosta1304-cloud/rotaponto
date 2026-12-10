@@ -62,7 +62,7 @@ import {
 } from './cloud.js';
 import { downloadCSV, downloadOvertimeCSV, triggerBlobDownload } from './export-csv.js';
 import { generateTimesheetPDF } from './export-pdf.js';
-import { calculateFleetOvertimeANTT, formatBRL, normalizeAnttConfig } from './antt.js';
+import { calculateFleetOvertimeANTT, normalizeAnttConfig } from './antt.js';
 
 // ===== Estado de UI Global =====
 const ui = {
@@ -1423,11 +1423,6 @@ function renderFleetMonitor() {
 
                     <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
                       ${anttLiveChip}
-                      ${
-                        antt && antt.totalExtraCost > 0
-                          ? `<span class="mono" style="font-size:0.76rem;font-weight:800;color:var(--ink)">${formatBRL(antt.totalExtraCost)}</span>`
-                          : ''
-                      }
                     </div>
 
                     ${
@@ -1547,17 +1542,17 @@ function renderOvertimeANTT() {
       <div class="kpi-card">
         <div class="kpi-label">HE +${cfg.percentualHe1}% (Regulamentar)</div>
         <div class="kpi-value" style="color:var(--amber)">${formatDuration(gt.he50Ms)}</div>
-        <div class="kpi-sub mono"><strong>${formatBRL(gt.costHe50)}</strong> estimado</div>
+        <div class="kpi-sub">Até ${cfg.limiteHeDiarioMin / 60}h/dia padrão ANTT</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">HE +${cfg.percentualHe2}% (Exced. / Dom)</div>
         <div class="kpi-value" style="color:var(--crimson)">${formatDuration(gt.he100Ms)}</div>
-        <div class="kpi-sub mono"><strong>${formatBRL(gt.costHe100)}</strong> estimado</div>
+        <div class="kpi-sub">Acima do teto ou domingos</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Espera ${cfg.percentualEspera}% (Doca)</div>
         <div class="kpi-value" style="color:var(--sky)">${formatDuration(gt.esperaMs)}</div>
-        <div class="kpi-sub mono"><strong>${formatBRL(gt.costEspera)}</strong> • Total: ${formatBRL(gt.totalExtraCost)}</div>
+        <div class="kpi-sub mono">Total Extras: <strong>${formatDuration(gt.totalExtraMs)}</strong></div>
       </div>
     </div>
 
@@ -1575,21 +1570,20 @@ function renderOvertimeANTT() {
     <div class="card">
       <div class="card-header">
         <h3 class="card-title">${ICONS.users} Fechamento Consolidado por Motorista</h3>
-        <span class="mono" style="font-size:0.82rem;font-weight:800;color:var(--ink)">Total Extras: ${formatBRL(gt.totalExtraCost)}</span>
+        <span class="mono" style="font-size:0.82rem;font-weight:800;color:var(--ink)">Total HE: ${formatDuration(gt.totalExtraMs)}</span>
       </div>
       <div class="table-wrap">
         <table class="data-table">
           <thead>
             <tr>
               <th>Motorista</th>
-              <th>Valor/h</th>
               <th>Dias</th>
               <th>Normais</th>
               <th>HE ${cfg.percentualHe1}%</th>
               <th>HE ${cfg.percentualHe2}%</th>
+              <th>Total HE</th>
               <th>Espera ${cfg.percentualEspera}%</th>
               <th>Noturno</th>
-              <th>Custo Extras</th>
               <th>ANTT</th>
               <th>Espelho</th>
             </tr>
@@ -1597,20 +1591,19 @@ function renderOvertimeANTT() {
           <tbody>
             ${report.driverSummaries
               .map(
-                ({ driver, hourlyRate, totals }) => `
+                ({ driver, totals }) => `
                 <tr>
                   <td>
                     <div style="font-weight:700">${esc(driver.name)}</div>
                     <div class="mono" style="font-size:0.72rem;color:var(--ink-muted)">${esc(driver.matricula)} • ${totals.kmTotal} km</div>
                   </td>
-                  <td class="mono">${formatBRL(hourlyRate)}</td>
                   <td class="mono">${totals.days}</td>
                   <td class="mono">${formatDuration(totals.normalMs)}</td>
                   <td class="mono" style="color:${totals.he50Ms > 0 ? 'var(--amber)' : 'var(--ink-muted)'};font-weight:700">${formatDuration(totals.he50Ms)}</td>
                   <td class="mono" style="color:${totals.he100Ms > 0 ? 'var(--crimson)' : 'var(--ink-muted)'};font-weight:700">${formatDuration(totals.he100Ms)}</td>
+                  <td class="mono"><strong>${formatDuration(totals.totalExtraMs)}</strong></td>
                   <td class="mono" style="color:${totals.esperaMs > 0 ? 'var(--sky)' : 'var(--ink-muted)'};font-weight:700">${formatDuration(totals.esperaMs)}</td>
                   <td class="mono">${formatDuration(totals.nightMs)}</td>
-                  <td class="mono"><strong>${formatBRL(totals.totalExtraCost)}</strong></td>
                   <td>
                     <span class="badge ${totals.violationsCount === 0 ? 'badge-emerald' : 'badge-crimson'}">
                       ${totals.violationsCount === 0 ? 'Conforme' : `${totals.violationsCount} alerta(s)`}
@@ -1643,9 +1636,9 @@ function renderOvertimeANTT() {
               <th>Normal (${cfg.jornadaPadraoMin / 60}h)</th>
               <th>HE ${cfg.percentualHe1}%</th>
               <th>HE ${cfg.percentualHe2}%</th>
+              <th>Total HE</th>
               <th>Espera ${cfg.percentualEspera}%</th>
               <th>Interj.</th>
-              <th>Extras R$</th>
               <th>Conformidade ANTT</th>
             </tr>
           </thead>
@@ -1671,9 +1664,9 @@ function renderOvertimeANTT() {
                         <td class="mono">${formatDuration(r.normalMs)}</td>
                         <td class="mono" style="color:${r.he50Ms > 0 ? 'var(--amber)' : 'var(--ink-muted)'};font-weight:700">${formatDuration(r.he50Ms)}</td>
                         <td class="mono" style="color:${r.he100Ms > 0 ? 'var(--crimson)' : 'var(--ink-muted)'};font-weight:700">${formatDuration(r.he100Ms)}</td>
+                        <td class="mono"><strong>${formatDuration(r.totalExtraMs)}</strong></td>
                         <td class="mono" style="color:${r.esperaMs > 0 ? 'var(--sky)' : 'var(--ink-muted)'};font-weight:700">${formatDuration(r.esperaMs)}</td>
                         <td class="mono">${r.interjornadaMs !== null ? formatDuration(r.interjornadaMs) : '--'}</td>
-                        <td class="mono"><strong>${formatBRL(r.totalExtraCost)}</strong></td>
                         <td>
                           ${
                             r.compliant
@@ -1714,24 +1707,18 @@ function renderOvertimeANTT() {
 
         <div class="form-row">
           <div class="form-group">
-            <label class="form-label" for="cfg-he1">Adicional HE Faixa 1 (%)</label>
+            <label class="form-label" for="cfg-he1">Faixa 1 de HE (%)</label>
             <input id="cfg-he1" type="number" min="50" max="150" class="form-control mono" value="${cfg.percentualHe1}" />
           </div>
           <div class="form-group">
-            <label class="form-label" for="cfg-he2">Adicional HE Excedente / Dom (%)</label>
+            <label class="form-label" for="cfg-he2">Faixa Excedente / Domingo (%)</label>
             <input id="cfg-he2" type="number" min="50" max="200" class="form-control mono" value="${cfg.percentualHe2}" />
           </div>
         </div>
 
-        <div class="form-row">
-          <div class="form-group">
-            <label class="form-label" for="cfg-espera">Tempo de Espera Art. 235-C (%)</label>
-            <input id="cfg-espera" type="number" min="0" max="100" class="form-control mono" value="${cfg.percentualEspera}" />
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="cfg-rate">Valor-Hora Padrão da Frota (R$)</label>
-            <input id="cfg-rate" type="number" step="0.50" min="1" class="form-control mono" value="${cfg.valorHoraPadrao.toFixed(2)}" />
-          </div>
+        <div class="form-group">
+          <label class="form-label" for="cfg-espera">Referência Tempo de Espera Art. 235-C (%)</label>
+          <input id="cfg-espera" type="number" min="0" max="100" class="form-control mono" value="${cfg.percentualEspera}" />
         </div>
 
         <div class="form-group" style="display:flex;align-items:center;gap:10px;background:var(--bg);padding:10px 12px;border-radius:10px;border:1px solid var(--border)">
@@ -1989,7 +1976,6 @@ function renderFleetAndTeam() {
                   <td>
                     <div style="font-weight:600">Cat. ${esc(u.cnh || '-')}</div>
                     <div style="font-size:0.74rem;color:var(--ink-muted)">${esc(u.unit)}</div>
-                    ${u.role === 'motorista' ? `<div class="mono" style="font-size:0.72rem;color:var(--emerald);font-weight:700">${formatBRL(u.hourlyRate || db.company.antt?.valorHoraPadrao)}/h</div>` : ''}
                   </td>
                   <td>
                     <span class="badge ${u.faceIsDemo ? 'badge-slate' : 'badge-emerald'}">
@@ -2143,7 +2129,7 @@ function renderReportsTab() {
     <div class="card">
       <div class="card-header">
         <h3 class="card-title">
-          Prévia do Espelho ANTT (${rows.length} dia(s) • Normais ${formatDuration(gt.normalMs)} • HE ${formatDuration(gt.totalExtraMs)} • ${formatBRL(gt.totalExtraCost)})
+          Prévia do Espelho ANTT (${rows.length} dia(s) • Normais ${formatDuration(gt.normalMs)} • HE ${formatDuration(gt.totalExtraMs)})
         </h3>
       </div>
       <div class="table-wrap">
@@ -2315,7 +2301,6 @@ function bindManagerEvents() {
     const percentualHe1 = Number(document.getElementById('cfg-he1').value) || 50;
     const percentualHe2 = Number(document.getElementById('cfg-he2').value) || 100;
     const percentualEspera = Number(document.getElementById('cfg-espera').value);
-    const valorHoraPadrao = Number(document.getElementById('cfg-rate').value) || 18.5;
     const esperaSeparada = document.getElementById('cfg-espera-sep').checked;
 
     db.company.antt = normalizeAnttConfig({
@@ -2326,7 +2311,6 @@ function bindManagerEvents() {
       percentualHe1,
       percentualHe2,
       percentualEspera: Number.isNaN(percentualEspera) ? 30 : percentualEspera,
-      valorHoraPadrao,
       esperaSeparada,
     });
     syncCompanySettings();
@@ -3053,7 +3037,6 @@ async function exportReceiptCardPNG(p, company) {
  */
 function openNewUserModal(existing = null) {
   const isEdit = Boolean(existing);
-  const defaultRate = existing?.hourlyRate || getStore().company.antt?.valorHoraPadrao || 18.5;
 
   openModal(`
     <div class="modal-header">
@@ -3096,13 +3079,9 @@ function openNewUserModal(existing = null) {
             <input id="nu-mat" type="text" class="form-control mono" placeholder="MOT-201" value="${esc(existing?.matricula || '')}" />
           </div>
           <div class="form-group">
-            <label class="form-label" for="nu-rate">Valor-Hora (R$)</label>
-            <input id="nu-rate" type="number" step="0.50" min="1" class="form-control mono" value="${Number(defaultRate).toFixed(2)}" />
+            <label class="form-label" for="nu-unit">Unidade / Filial Mahnic</label>
+            <input id="nu-unit" type="text" class="form-control" placeholder="Matriz Mahnic — Aparecida de Goiânia/GO" value="${esc(existing?.unit || 'Matriz Mahnic — Aparecida de Goiânia/GO')}" />
           </div>
-        </div>
-        <div class="form-group">
-          <label class="form-label" for="nu-unit">Unidade / Filial Mahnic</label>
-          <input id="nu-unit" type="text" class="form-control" placeholder="Matriz Mahnic — Aparecida de Goiânia/GO" value="${esc(existing?.unit || 'Matriz Mahnic — Aparecida de Goiânia/GO')}" />
         </div>
       </div>
       <div class="modal-footer">
@@ -3141,7 +3120,6 @@ function openNewUserModal(existing = null) {
       role: document.getElementById('nu-role').value,
       cnh: document.getElementById('nu-cnh').value,
       matricula: document.getElementById('nu-mat').value,
-      hourlyRate: Number(document.getElementById('nu-rate').value) || 18.5,
       unit: document.getElementById('nu-unit').value,
       phone: existing?.phone || '',
     });

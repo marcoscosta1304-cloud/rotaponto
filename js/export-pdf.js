@@ -5,7 +5,7 @@
 
 import { formatCPF, sha256Hex } from './crypto.js';
 import { EVENT_TYPES, formatDuration, getDateKey } from './store.js';
-import { calculateDriverDayANTT, formatBRL, normalizeAnttConfig } from './antt.js';
+import { calculateDriverDayANTT, normalizeAnttConfig } from './antt.js';
 import { triggerBlobDownload } from './export-csv.js';
 
 // Converte string UTF-8 JS para string literal PDF em WinAnsiEncoding (suporta acentos PT-BR)
@@ -203,17 +203,14 @@ export async function generateTimesheetPDF({ company, driver, punches, periodLab
   const sortedPunches = [...punches].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
   const { rows, cfg } = computeAnttDailyRowsForPdf(sortedPunches, driver, company);
 
-  // Totais ANTT
+  // Totais ANTT (em horas)
   const totalNormalMs = rows.reduce((s, r) => s + r.normalMs, 0);
   const totalHe50Ms = rows.reduce((s, r) => s + r.he50Ms, 0);
   const totalHe100Ms = rows.reduce((s, r) => s + r.he100Ms, 0);
+  const totalExtraMs = totalHe50Ms + totalHe100Ms;
   const totalEsperaMs = rows.reduce((s, r) => s + r.esperaMs, 0);
   const totalNightMs = rows.reduce((s, r) => s + r.nightMs, 0);
   const totalKm = rows.reduce((s, r) => s + r.kmDay, 0);
-  const totalCostHe50 = rows.reduce((s, r) => s + r.costHe50, 0);
-  const totalCostHe100 = rows.reduce((s, r) => s + r.costHe100, 0);
-  const totalCostEspera = rows.reduce((s, r) => s + r.costEspera, 0);
-  const totalExtraCost = rows.reduce((s, r) => s + r.totalExtraCost, 0);
   const totalViolations = rows.reduce((s, r) => s + r.violations.length, 0);
 
   const summaryDigest = await sha256Hex(
@@ -248,7 +245,7 @@ export async function generateTimesheetPDF({ company, driver, punches, periodLab
     pdf.text('COLABORADOR / MOTORISTA', marginX + 10, y + 14, { font: 'F2', size: 7.5, color: [100, 116, 139] });
     pdf.text(driver.name, marginX + 10, y + 29, { font: 'F2', size: 12, color: [15, 23, 42] });
     pdf.text(
-      `CPF: ${formatCPF(driver.cpf)}  |  Matr: ${driver.matricula}  |  CNH: ${driver.cnh || '-'}  |  Valor-Hora: ${formatBRL(driver.hourlyRate || cfg.valorHoraPadrao)}`,
+      `CPF: ${formatCPF(driver.cpf)}  |  Matr: ${driver.matricula}  |  CNH: ${driver.cnh || '-'}  |  Unidade: ${driver.unit || '-'}`,
       marginX + 10,
       y + 45,
       { font: 'F1', size: 8.2, color: [51, 65, 85] }
@@ -369,30 +366,31 @@ export async function generateTimesheetPDF({ company, driver, punches, periodLab
 
   y += 14;
 
-  // ===== Quadro de Fechamento Financeiro / Conformidade ANTT =====
+  // ===== Quadro de Fechamento de Horas ANTT =====
   if (y > 700) {
     pdf.newPage();
     y = 42;
   }
   pdf.rect(marginX, y, contentW, 56, { fill: [255, 251, 235], stroke: [217, 119, 6], lineWidth: 0.7 });
-  pdf.text('FECHAMENTO AUTOMATICO DE EXTRAS ANTT (ESTIMATIVA PARA FOLHA / GESTAO)', marginX + 10, y + 14, {
+  pdf.text('FECHAMENTO AUTOMATICO DE HORAS — JORNADA PADRAO ANTT (LEI 13.103)', marginX + 10, y + 14, {
     font: 'F2',
     size: 8,
     color: [146, 64, 14],
   });
   pdf.text(
-    `HE +${cfg.percentualHe1}%: ${formatDuration(totalHe50Ms)} (${formatBRL(totalCostHe50)})   |   ` +
-      `HE +${cfg.percentualHe2}%: ${formatDuration(totalHe100Ms)} (${formatBRL(totalCostHe100)})   |   ` +
-      `Espera ${cfg.percentualEspera}%: ${formatDuration(totalEsperaMs)} (${formatBRL(totalCostEspera)})`,
+    `Normais (${cfg.jornadaPadraoMin / 60}h): ${formatDuration(totalNormalMs)}   |   ` +
+      `HE +${cfg.percentualHe1}%: ${formatDuration(totalHe50Ms)}   |   ` +
+      `HE +${cfg.percentualHe2}%: ${formatDuration(totalHe100Ms)}   |   ` +
+      `Espera ${cfg.percentualEspera}%: ${formatDuration(totalEsperaMs)}`,
     marginX + 10,
     y + 30,
     { font: 'F1', size: 8, color: [15, 23, 42] }
   );
   pdf.text(
-    `Adic. Noturno (22h-05h): ${formatDuration(totalNightMs)}   |   TOTAL EXTRAS ESTIMADO: ${formatBRL(totalExtraCost)}   |   Alertas ANTT: ${totalViolations}`,
+    `Adic. Noturno (22h-05h): ${formatDuration(totalNightMs)}   |   TOTAL HORAS EXTRAS: ${formatDuration(totalExtraMs)}   |   Alertas ANTT: ${totalViolations}`,
     marginX + 10,
     y + 45,
-    { font: 'F2', size: 8.2, color: [15, 41, 66] }
+    { font: 'F2', size: 8.2, color: [0, 90, 43] }
   );
 
   y += 70;
