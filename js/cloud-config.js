@@ -1,12 +1,9 @@
 /**
  * Mahnic RotaPonto v2 — Configuração Fixa do Banco na Nuvem (Supabase)
- *
- * Opcional: preencha `url` e `anonKey` abaixo caso queira que TODOS os celulares
- * que abrirem o link do GitHub Pages conectem automaticamente no banco da Mahnic
- * sem precisar colar as chaves no aparelho.
+ * Chave pública de cliente (sb_publishable_) para sincronização automática de toda a frota Mahnic.
  */
 
 export const STATIC_CLOUD_CONFIG = {
-  url: '',
-  anonKey: '',
+  url: 'https://pekwubzsjaypkxdymyht.supabase.co',
+  anonKey: 'sb_publishable_SBDOQEWKL45WaBi61aXiuQ_-SunckM5',
 };
